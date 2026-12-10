@@ -362,6 +362,24 @@
     });
     document.addEventListener('click', function (e) { if (!e.target.closest('#books-menu')) closeBooks(); });
     document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeBooks(); });
+    // Left and right arrows step to the previous or next page of the book, in the order of its contents, as the arrows
+    // step through the viewer's map list; wraps around. Up and down still scroll the page. The address is replaced, so
+    // stepping does not fill the browser history. Not while typing in a field or with a modifier key.
+    document.addEventListener('keydown', function (e) {
+      var dir = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+      if (!dir || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.target.closest && e.target.closest('input, select, textarea, [contenteditable]')) return;
+      if (!shownPage || !$('signin').hidden) return;
+      var cut = shownPage.indexOf('/'), book = shownPage.slice(0, cut), name = shownPage.slice(cut + 1);
+      if (!navs[book]) return;
+      var list = pagesOf(navs[book]), n = list.length;
+      if (n < 2) return;
+      var i = list.findIndex(function (p) { return p.page === name; });
+      var next = list[i < 0 ? (dir > 0 ? 0 : n - 1) : (i + dir + n) % n];
+      e.preventDefault();
+      closeBooks();
+      location.replace('#/' + encodeURIComponent(book) + '/' + encodeURIComponent(next.page));
+    });
     splitter();
     $('menu-toggle').addEventListener('click', function () { $('side').classList.toggle('closed'); });
     // A link to a heading of the page shown (#a-heading) scrolls there; the address keeps the page.
