@@ -208,10 +208,11 @@
   // The book's contents: each section as a heading with its entries set in under it, a page or a section of its own
   // (as deep as nav.json goes); a section of one page with the page's own title is the page's line alone
   // (Architecture), so a heading never sits over a single line repeating it.
-  function contents(book, n) {
+  // The page shown has the class here (its look in book.css).
+  function contents(book, n, name) {
     function entries(list) {
       return list.map(function (e) {
-        if (!e.section) return '<a href="' + href(book, e.page) + '">' + esc(e.title) + '</a>';
+        if (!e.section) return '<a href="' + href(book, e.page) + '"' + (e.page === name ? ' class="here" aria-current="page"' : '') + '>' + esc(e.title) + '</a>';
         var inner = entries(e.pages || []);
         if (!inner) return '';
         if (e.pages.length === 1 && !e.pages[0].section && e.pages[0].title === e.section) return '<div class="part">' + inner + '</div>';
@@ -219,6 +220,15 @@
       }).join('');
     }
     return entries(n.sections);
+  }
+
+  // The page shown kept in sight in a long side menu: scrolled into it only when it is outside.
+  function hereInView() {
+    var side = $('side'), a = side.querySelector('a.here');
+    if (!a || side.hidden) return;
+    var box = side.getBoundingClientRect(), r = a.getBoundingClientRect();
+    var top = Math.max(box.top, 0), bottom = Math.min(box.bottom, window.innerHeight);
+    if (r.top < top || r.bottom > bottom) side.scrollTop += r.top - (top + bottom) / 2 + r.height / 2;   // to the middle of what is seen
   }
 
   // Every page of a book in the order of its contents.
@@ -241,7 +251,7 @@
       if (!file) throw new Error('There is no page "' + name + '" in this book.');
       return blob(book, files[file]).then(function (text) {
         if (id !== current) return;
-        $('side').innerHTML = contents(book, n);
+        $('side').innerHTML = contents(book, n, name);
         $('main').innerHTML = file.slice(-3) === '.md' ? marked.parse(text) : text;
         headingIds();
         shownPage = book + '/' + name;
@@ -259,6 +269,7 @@
         document.title = h1 && h1.textContent !== n.title ? h1.textContent + ' · ' + n.title : n.title;
         runScripts();   // with the page in view, so a script can measure
         scrollToHeading(anchor);
+        hereInView();
         show();
         readTitles().then(function () { prefetch(book); });
       });
