@@ -42,7 +42,9 @@ button:focus-visible, a:focus-visible { outline: 1px solid #bdc1c6; outline-offs
    gap, the cursor shows it. */
 .side { flex: 0 0 var(--side-w, 240px); position: sticky; top: 0; max-height: 100vh; overflow-y: auto; padding: 20px 12px 40px 12px; font-size: 14px; }
 .side a { display: block; color: var(--ink); padding: 2px 0; }
-/* The contents as a book's: a section's name in grey over its pages, set in a little; the page shown is not marked. */
+/* The contents as a book's: a section's name in grey over its pages, set in a little. Every title on one line, a long
+   one cut at the menu's edge with an ellipsis, as the viewer's map list. */
+.side a, .side .part-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .side .part + .part { margin-top: 10px; }
 .side .part-pages .part + .part, .side .part-pages a + .part { margin-top: 6px; }
 .side .part-pages .part + a { margin-top: 6px; }
