@@ -30,34 +30,87 @@
   var shown = null;   // the book shown, marked in the books menu (null on an error: none marked)
 
   function clearPages() { store.keys().forEach(function (k) { if (k.slice(0, 3) === 'bb:') store.del(k); }); }
-  function forget() { books = null; listings = {}; navs = {}; shownPage = null; titlesRead = null; titlesDone = false; }
+  function forget() { books = null; listings = {}; navs = {}; shelf = null; shelfNow = null; texts = {}; prefetched = {}; shownPage = null; titlesRead = null; titlesDone = false; }
   function show() { document.documentElement.classList.remove('hold'); }
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
   function href(book, page) { return esc('#/' + encodeURIComponent(book) + (page ? '/' + encodeURIComponent(page) : '')); }
 
   function SignInError(message) { this.message = message; }
 
-  function api(path, raw) {
+  // GitHub's hourly allowance is the token owner's, shared by every page and tool that reads with their tokens, so the
+  // reader asks as little as it can: the whole repository in one listing (its git tree), answered "not changed" (304,
+  // which GitHub does not count) while nothing changed; a file once per version; and nothing at all from the moment
+  // GitHub says the allowance is spent until the time it gives (x-ratelimit-reset), which the message names.
+  var waitUntil = 0;  // ms: GitHub's allowance spent until then, no request sent before it
+  function untilText() {
+    var d = new Date(waitUntil), mins = Math.max(1, Math.ceil((waitUntil - Date.now()) / 60000));
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + ' (in ' + mins + ' minute' + (mins === 1 ? '' : 's') + ')';
+  }
+  function limitError() {
+    return new Error('GitHub\'s hourly allowance for this token is spent (it is shared by every page that reads with your tokens). Books open again at ' + untilText() + '.');
+  }
+  function api(path, raw, etag) {
     var repo = store.get('bb-repo'), token = store.get('bb-token');
     if (!repo || !token) return Promise.reject(new SignInError(''));
-    return fetch(API + repo + path, {
-      headers: { Authorization: 'Bearer ' + token, Accept: raw ? 'application/vnd.github.raw' : 'application/vnd.github+json' },
-      cache: 'no-store'
-    }).catch(function () {
+    if (Date.now() < waitUntil) return Promise.reject(limitError());
+    var headers = { Authorization: 'Bearer ' + token, Accept: raw ? 'application/vnd.github.raw' : 'application/vnd.github+json' };
+    if (etag) headers['If-None-Match'] = etag;
+    return fetch(API + repo + path, { headers: headers, cache: 'no-store' }).catch(function () {
       throw new Error('GitHub could not be reached. Check the connection and reload.');
     }).then(function (r) {
+      if (r.status === 304) return null;   // not changed since etag: the caller keeps what it has
       if (r.status === 401) throw new SignInError('The token was not accepted.');
-      if (r.status === 403 && r.headers.get('x-ratelimit-remaining') === '0') throw new Error('GitHub\'s rate limit is reached. Try again in a few minutes.');
-      if ((r.status === 403 || r.status === 404) && path === '/contents/') throw new SignInError('The repository was not found, or the token cannot read it.');
+      var spent = r.headers.get('x-ratelimit-remaining') === '0', after = parseInt(r.headers.get('retry-after'), 10);
+      if ((r.status === 403 || r.status === 429) && (spent || after > 0)) {
+        var reset = parseInt(r.headers.get('x-ratelimit-reset'), 10);
+        waitUntil = spent && reset > 0 ? reset * 1000 : Date.now() + (after > 0 ? after : 60) * 1000;
+        throw limitError();
+      }
+      if ((r.status === 403 || r.status === 404) && (path === '/contents/' || path.indexOf('/git/trees/') === 0)) throw new SignInError('The repository was not found, or the token cannot read it.');
       if (!r.ok) throw new Error('GitHub answered ' + r.status + '.');
-      return raw ? r.text() : r.json();
+      return raw ? r.text() : r.json().then(function (d) { if (etag !== undefined) d = { body: d, etag: r.headers.get('etag') }; return d; });
     });
+  }
+
+  // The repository's books and every book's files (name -> sha) from its git tree, one request a visit, kept in the
+  // browser with its etag (bb-tree) so a reload asks only whether it changed. A tree GitHub cuts short (past about
+  // 100,000 entries) is not used: then the folders are listed one by one, as before.
+  var shelfNow = null;   // the shelf as last read
+  var shelf = null;   // this visit's reading: { books: [...], files: { book: { name: sha } } } or null
+  function readShelf() {
+    if (shelf) return shelf;
+    var kept = null;
+    try { kept = JSON.parse(store.get('bb-tree')); } catch (e) { kept = null; }
+    if (kept && kept.repo !== store.get('bb-repo')) kept = null;
+    var ask = function (tag) { return api('/git/trees/HEAD?recursive=1', false, tag); };
+    return (shelf = ask(kept && kept.etag || '').catch(function (err) {
+      if (err instanceof SignInError || /allowance/.test(err.message) || !kept) throw err;
+      return ask('');   // the conditional request refused on its way (not by GitHub): asked plainly
+    }).then(function (d) {
+      if (d === null) return (shelfNow = kept);
+      if (!d.body || !Array.isArray(d.body.tree) || d.body.truncated) return null;
+      var files = {}, sizes = {};
+      d.body.tree.forEach(function (e) {
+        var parts = e.path.split('/');
+        if (e.type === 'tree' && parts.length === 1) { files[e.path] = files[e.path] || {}; sizes[e.path] = sizes[e.path] || {}; }
+        else if (e.type === 'blob' && parts.length === 2) {
+          (files[parts[0]] = files[parts[0]] || {})[parts[1]] = e.sha;
+          (sizes[parts[0]] = sizes[parts[0]] || {})[parts[1]] = e.size;
+        }
+      });
+      var got = { repo: store.get('bb-repo'), etag: d.etag, books: Object.keys(files).sort(), files: files, sizes: sizes };
+      if (d.etag) store.set('bb-tree', JSON.stringify(got));
+      return (shelfNow = got);
+    }).catch(function (err) { shelf = null; throw err; }));
   }
 
   function shelfList() {
     if (books) return Promise.resolve(books);
-    return api('/contents/').then(function (items) {
-      return (books = items.filter(function (it) { return it.type === 'dir'; }).map(function (it) { return it.name; }));
+    return readShelf().then(function (t) {
+      if (t) return (books = t.books);
+      return api('/contents/').then(function (items) {
+        return (books = items.filter(function (it) { return it.type === 'dir'; }).map(function (it) { return it.name; }));
+      });
     });
   }
 
@@ -65,19 +118,30 @@
     if (listings[book]) return Promise.resolve(listings[book]);
     return shelfList().then(function (list) {
       if (list.indexOf(book) < 0) throw new Error('There is no book "' + book + '".');
-      return api('/contents/' + encodeURIComponent(book));
-    }).then(function (items) {
-      var map = {}, keep = {}, prefix = 'bb:' + book + ':';
-      items.forEach(function (it) { if (it.type === 'file') { map[it.name] = it.sha; keep[prefix + it.sha] = 1; } });
+      return readShelf().then(function (t) {
+        if (t) return t.files[book] || {};
+        return api('/contents/' + encodeURIComponent(book)).then(function (items) {
+          var m = {};
+          items.forEach(function (it) { if (it.type === 'file') m[it.name] = it.sha; });
+          return m;
+        });
+      });
+    }).then(function (map) {
+      var keep = {}, prefix = 'bb:' + book + ':';
+      Object.keys(map).forEach(function (n) { keep[prefix + map[n]] = 1; });
       store.keys().forEach(function (k) { if (k.indexOf(prefix) === 0 && !keep[k]) store.del(k); });
       return (listings[book] = map);
     });
   }
 
+  // A file by its sha: from this visit's memory, else the browser's store, else GitHub once. A page too large for the
+  // store (the browser keeps about 5 MB in all) is still read only once a visit.
+  var texts = {};   // sha -> promise of its text, this visit
   function blob(book, sha) {
+    if (texts[sha]) return texts[sha];
     var key = 'bb:' + book + ':' + sha, kept = store.get(key);
-    if (kept !== null) return Promise.resolve(kept);
-    return api('/git/blobs/' + sha, true).then(function (text) { store.set(key, text); return text; });
+    if (kept !== null) return (texts[sha] = Promise.resolve(kept));
+    return (texts[sha] = api('/git/blobs/' + sha, true).then(function (text) { store.set(key, text); return text; }, function (err) { delete texts[sha]; throw err; }));
   }
 
   function nav(book) {
@@ -88,13 +152,26 @@
     }).then(function (text) { return (navs[book] = JSON.parse(text)); });
   }
 
-  // Everything of a book downloaded quietly once its first page is shown, so the next pages open at once.
+  // A book's pages downloaded quietly once its first page is shown, so the next pages open at once: once a visit, only
+  // pages small enough to keep (PREFETCH_MAX), and stopped as soon as the browser's store is full, a read fails or the
+  // tab is hidden. (Until 2026-12-28 every file of the book was read again at every page shown when the book was larger
+  // than the store: the viewer book, 295 files and 86 MB, cost about 300 of GitHub's 5,000 requests an hour a page.)
+  var PREFETCH_MAX = 150000, prefetched = {};
   function prefetch(book) {
-    var files = listings[book] || {};
+    if (prefetched[book]) return;
+    prefetched[book] = true;
+    var files = listings[book] || {}, sizes = sizesOf(book);
     Object.keys(files).reduce(function (p, name) {
-      return p.then(function () { return blob(book, files[name]); }).catch(function () { /* fetched when opened */ });
-    }, Promise.resolve());
+      return p.then(function (go) {
+        if (!go || document.hidden) return false;
+        var key = 'bb:' + book + ':' + files[name];
+        if (store.get(key) !== null) return true;
+        if (!/\.(md|html|json)$/.test(name) || !(sizes[name] <= PREFETCH_MAX)) return true;
+        return blob(book, files[name]).then(function () { return store.get(key) !== null; });   // not kept: the store is full, so no more
+      });
+    }, Promise.resolve(true)).catch(function () { /* fetched when opened */ });
   }
+  function sizesOf(book) { return (shelfNow && shelfNow.sizes && shelfNow.sizes[book]) || {}; }   // name -> bytes (none without the tree: nothing read ahead)
 
   function signedIn(on) {
     $('signin').hidden = on;
@@ -346,6 +423,7 @@
       store.del('bb-token');
       clearPages();
       store.del('bb-titles');
+      store.del('bb-tree');
       forget();
       current++;
       signIn('');
