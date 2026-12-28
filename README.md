@@ -10,7 +10,7 @@ browser with a read-only GitHub token, which the visitor types once (a password 
   section of its `nav.json` with its pages, each title on one line, the page shown filled in blue and kept in sight; the left and right arrow keys step to the previous or next page, wrapping around (its width dragged by the gap after it, as the viewer's list: out of sight
   under 60 px, a click on the gap brings it back, a double click the usual width), where an entry may be a section of its own (up to three layers: part, chapter, page; a section of one
   page named as the page shows as that page alone). `#/<book>/<page>#<heading>` opens a page at a heading (GitHub's heading ids), a link
-  `#<heading>` in a page scrolls to it, and an HTML page's own scripts run (a figure drawn by the page). Pages read are kept in the browser until sign-out.
+  `#<heading>` in a page scrolls to it, and an HTML page's own scripts run (a figure drawn by the page). Every book's pages are read ahead quietly and kept in the browser (IndexedDB, about 160 MB for all books), across visits and reloads; after the first visits only the pages changed since are read. When GitHub cannot be asked (its hourly allowance spent, no connection, the token not accepted), the pages are shown from the kept copy, with one line over the page saying so and when it was kept. Sign-out, or a visit with no token, clears it.
 - `marked.min.js`: marked 12.0.2 (MIT licence), turns the Markdown pages into HTML.
 
 The token is kept in the browser's storage for this origin, which every Pages site of the organisation shares

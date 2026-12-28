@@ -84,3 +84,5 @@ main img { max-width: 100%; height: auto; }   /* a picture narrowed to the colum
   .split { display: none; }
   main { padding: 12px 16px 48px; }
 }
+/* A page shown from the copy kept in the browser while GitHub cannot be asked: one quiet line over it. */
+.kept-note { color: var(--grey); font-size: 0.85em; margin: 0 0 1em; }

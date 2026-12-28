@@ -6,8 +6,11 @@
 // shown. The side menu is the book's contents, as a book's: every section of nav.json with its pages, always whole;
 // an entry in a section's pages is a page ({page, title}) or a section of its own ({section, pages}), so a book has
 // up to three layers (part, chapter, page); a section of one page named as the page is that page's line alone. A file
-// is fetched by its git blob sha and kept in localStorage as bb:<book>:<sha>, so it is downloaded once until it
-// changes; keys of a book no longer in its listing are dropped, and sign-out drops them all.
+// is fetched by its git blob sha and kept in the browser's IndexedDB (database bb: files by <book>:<sha>, and which
+// version of each <book>/<name> is kept), across visits and reloads, so it is downloaded once until it changes. The
+// kept copy is never dropped when GitHub refuses (its hourly allowance spent, 403, 429, no connection, the token not
+// accepted): the pages are then shown from it, with one quiet line saying so and when they were kept. Only sign-out,
+// or a visit with no token, clears it (a closed site's pages must not stay readable in a browser without a token).
 (function () {
   'use strict';
   var API = 'https://api.github.com/repos/';
@@ -23,19 +26,119 @@
     del: function (k) { try { localStorage.removeItem(k); } catch (e) { /* nothing kept */ } },
     keys: function () { try { return Object.keys(localStorage); } catch (e) { return []; } }
   };
+  // The kept copy: IndexedDB (localStorage holds about 5 MB, the books about 160 MB). files: '<book>:<sha>' ->
+  // { text, at }; names: '<book>/<name>' -> { sha, at }, the version of each file kept, so a page whose newer version
+  // cannot be read now is shown as it was kept. Without IndexedDB (some private windows) nothing is kept: pages are read
+  // once a visit, as before.
+  var kept = (function () {
+    var opening = null;
+    function db() {
+      if (opening) return opening;
+      return (opening = new Promise(function (resolve) {
+        try {
+          var rq = indexedDB.open('bb', 2);
+          rq.onupgradeneeded = function () {
+            var d = rq.result;
+            ['files', 'names'].forEach(function (n) { if (!d.objectStoreNames.contains(n)) d.createObjectStore(n); });
+          };
+          rq.onsuccess = function () { resolve(rq.result); };
+          rq.onerror = rq.onblocked = function () { resolve(null); };
+        } catch (e) { resolve(null); }
+      }));
+    }
+    function run(stores, mode, work) {
+      return db().then(function (d) {
+        if (!d) return null;
+        return new Promise(function (resolve) {
+          var tx, out;
+          try { tx = d.transaction(stores, mode); } catch (e) { return resolve(null); }
+          tx.oncomplete = function () { resolve(out === undefined ? true : out); };
+          tx.onerror = tx.onabort = function () { resolve(null); };
+          out = work(tx);
+          if (out && typeof out === 'object' && 'onsuccess' in out) { var rq = out; out = undefined; rq.onsuccess = function () { out = rq.result === undefined ? null : rq.result; }; }
+        });
+      });
+    }
+    function range(prefix) { return IDBKeyRange.bound(prefix, prefix + '\uffff'); }
+    return {
+      file: function (book, sha) { return run('files', 'readonly', function (tx) { return tx.objectStore('files').get(book + ':' + sha); }); },
+      name: function (book, name) { return run('names', 'readonly', function (tx) { return tx.objectStore('names').get(book + '/' + name); }); },
+      // A file's new version kept, and the one it replaces dropped, in one step.
+      put: function (book, name, sha, text) {
+        var at = Date.now();
+        return run(['files', 'names'], 'readwrite', function (tx) {
+          var names = tx.objectStore('names'), files = tx.objectStore('files');
+          files.put({ text: text, at: at }, book + ':' + sha);
+          if (!name) return;
+          var rq = names.get(book + '/' + name);
+          rq.onsuccess = function () {
+            var old = rq.result;
+            if (old && old.sha !== sha) files.delete(book + ':' + old.sha);
+            names.put({ sha: sha, at: at }, book + '/' + name);
+          };
+        });
+      },
+      has: function (book) {   // name -> sha of the book's kept files
+        return run('names', 'readonly', function (tx) {
+          var map = {}, rq = tx.objectStore('names').openCursor(range(book + '/'));
+          rq.onsuccess = function () { var c = rq.result; if (c) { map[c.key.slice(book.length + 1)] = c.value.sha; c.continue(); } };
+          return map;
+        }).then(function (m) { return m || {}; });
+      },
+      // Files no longer in the book's listing dropped (only with a fresh listing from GitHub).
+      prune: function (book, listing) {
+        return run(['files', 'names'], 'readwrite', function (tx) {
+          var names = tx.objectStore('names'), files = tx.objectStore('files'), rq = names.openCursor(range(book + '/'));
+          rq.onsuccess = function () {
+            var c = rq.result;
+            if (!c) return;
+            var name = c.key.slice(book.length + 1);
+            if (!listing[name]) { files.delete(book + ':' + c.value.sha); c.delete(); }
+            c.continue();
+          };
+        });
+      },
+      pruneBooks: function (list) {   // books no longer in the repository
+        var keep = {};
+        list.forEach(function (b) { keep[b] = 1; });
+        return run(['files', 'names'], 'readwrite', function (tx) {
+          var names = tx.objectStore('names'), files = tx.objectStore('files'), rq = names.openCursor();
+          rq.onsuccess = function () {
+            var c = rq.result;
+            if (!c) return;
+            var book = c.key.slice(0, c.key.indexOf('/'));
+            if (!keep[book]) { files.delete(book + ':' + c.value.sha); c.delete(); }
+            c.continue();
+          };
+        });
+      },
+      clear: function () {
+        return run(['files', 'names'], 'readwrite', function (tx) { tx.objectStore('files').clear(); tx.objectStore('names').clear(); });
+      }
+    };
+  })();
+
   var books = null;   // the repository's books, read once per visit (also checks repository and token)
   var listings = {};  // book -> {file name: sha}, read once per visit
   var navs = {};      // book -> nav.json
   var current = 0;    // the route being shown; an older one that finishes late is dropped
   var shown = null;   // the book shown, marked in the books menu (null on an error: none marked)
 
+  // Pages kept in localStorage before 2026-12-28 (bb:<book>:<sha>) are dropped: they are in IndexedDB from now on.
   function clearPages() { store.keys().forEach(function (k) { if (k.slice(0, 3) === 'bb:') store.del(k); }); }
-  function forget() { books = null; listings = {}; navs = {}; shelf = null; shelfNow = null; texts = {}; prefetched = {}; shownPage = null; titlesRead = null; titlesDone = false; }
+  function clearKept() { clearPages(); store.del('bb-tree'); store.del('bb-titles'); return kept.clear(); }
+  function forget() { books = null; listings = {}; navs = {}; shelf = null; shelfNow = null; texts = {}; keptAt = {}; offline = null; readAhead = false; shownPage = null; titlesRead = null; titlesDone = false; }
   function show() { document.documentElement.classList.remove('hold'); }
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
   function href(book, page) { return esc('#/' + encodeURIComponent(book) + (page ? '/' + encodeURIComponent(page) : '')); }
 
   function SignInError(message) { this.message = message; }
+  // Why GitHub could not be asked, for the line over a page shown from the kept copy.
+  function why(err) {
+    if (err && err.why) return err.why;
+    if (err instanceof SignInError) return err.message ? 'the token was not accepted or cannot read the repository; sign out and in again with a token that can' : '';
+    return 'GitHub did not answer';
+  }
 
   // GitHub's hourly allowance is the token owner's, shared by every page and tool that reads with their tokens, so the
   // reader asks as little as it can: the whole repository in one listing (its git tree), answered "not changed" (304,
@@ -47,17 +150,25 @@
     return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + ' (in ' + mins + ' minute' + (mins === 1 ? '' : 's') + ')';
   }
   function limitError() {
-    return new Error('GitHub\'s hourly allowance for this token is spent (it is shared by every page that reads with your tokens). Books open again at ' + untilText() + '.');
+    var e = new Error('GitHub\'s hourly allowance for this token is spent (it is shared by every page that reads with your tokens). Books open again at ' + untilText() + '.');
+    e.why = 'GitHub\'s hourly allowance is spent until ' + untilText();
+    return e;
   }
+  var remaining = Infinity;   // GitHub's allowance left, as its last answer said
   function api(path, raw, etag) {
     var repo = store.get('bb-repo'), token = store.get('bb-token');
     if (!repo || !token) return Promise.reject(new SignInError(''));
     if (Date.now() < waitUntil) return Promise.reject(limitError());
+    if (offline && Date.now() < offline.retry) { var off = new Error('GitHub cannot be asked now.'); off.why = offline.why; return Promise.reject(off); }   // nothing sent while the books come from the kept copy
     var headers = { Authorization: 'Bearer ' + token, Accept: raw ? 'application/vnd.github.raw' : 'application/vnd.github+json' };
     if (etag) headers['If-None-Match'] = etag;
     return fetch(API + repo + path, { headers: headers, cache: 'no-store' }).catch(function () {
-      throw new Error('GitHub could not be reached. Check the connection and reload.');
+      var e = new Error('GitHub could not be reached. Check the connection and reload.');
+      e.why = 'GitHub could not be reached';
+      throw e;
     }).then(function (r) {
+      var left = parseInt(r.headers.get('x-ratelimit-remaining'), 10);
+      if (left >= 0) remaining = left;
       if (r.status === 304) return null;   // not changed since etag: the caller keeps what it has
       if (r.status === 401) throw new SignInError('The token was not accepted.');
       var spent = r.headers.get('x-ratelimit-remaining') === '0', after = parseInt(r.headers.get('retry-after'), 10);
@@ -79,15 +190,22 @@
   var shelf = null;   // this visit's reading: { books: [...], files: { book: { name: sha } } } or null
   function readShelf() {
     if (shelf) return shelf;
-    var kept = null;
-    try { kept = JSON.parse(store.get('bb-tree')); } catch (e) { kept = null; }
-    if (kept && kept.repo !== store.get('bb-repo')) kept = null;
+    var last = null;
+    try { last = JSON.parse(store.get('bb-tree')); } catch (e) { last = null; }
+    if (last && last.repo !== store.get('bb-repo')) last = null;
     var ask = function (tag) { return api('/git/trees/HEAD?recursive=1', false, tag); };
-    return (shelf = ask(kept && kept.etag || '').catch(function (err) {
-      if (err instanceof SignInError || /allowance/.test(err.message) || !kept) throw err;
+    var cut = function (err) { return err instanceof SignInError && !err.message || !last || !last.books; };
+    return (shelf = ask(last && last.etag || '').catch(function (err) {
+      if (err instanceof SignInError || err.why || !last) throw err;
       return ask('');   // the conditional request refused on its way (not by GitHub): asked plainly
+    }).catch(function (err) {
+      // GitHub refused or could not be reached: the books as last read, shown from the kept copy.
+      if (cut(err)) throw err;
+      offline = { why: why(err), retry: Math.max(waitUntil, Date.now() + 60000) };
+      return 'last';
     }).then(function (d) {
-      if (d === null) return (shelfNow = kept);
+      if (d === 'last') return (shelfNow = last);
+      if (d === null) return (shelfNow = last);
       if (!d.body || !Array.isArray(d.body.tree) || d.body.truncated) return null;
       var files = {}, sizes = {};
       d.body.tree.forEach(function (e) {
@@ -100,6 +218,7 @@
       });
       var got = { repo: store.get('bb-repo'), etag: d.etag, books: Object.keys(files).sort(), files: files, sizes: sizes };
       if (d.etag) store.set('bb-tree', JSON.stringify(got));
+      kept.pruneBooks(got.books);
       return (shelfNow = got);
     }).catch(function (err) { shelf = null; throw err; }));
   }
@@ -127,51 +246,77 @@
         });
       });
     }).then(function (map) {
-      var keep = {}, prefix = 'bb:' + book + ':';
-      Object.keys(map).forEach(function (n) { keep[prefix + map[n]] = 1; });
-      store.keys().forEach(function (k) { if (k.indexOf(prefix) === 0 && !keep[k]) store.del(k); });
+      if (!offline) kept.prune(book, map);
       return (listings[book] = map);
     });
   }
 
-  // A file by its sha: from this visit's memory, else the browser's store, else GitHub once. A page too large for the
-  // store (the browser keeps about 5 MB in all) is still read only once a visit.
-  var texts = {};   // sha -> promise of its text, this visit
-  function blob(book, sha) {
-    if (texts[sha]) return texts[sha];
-    var key = 'bb:' + book + ':' + sha, kept = store.get(key);
-    if (kept !== null) return (texts[sha] = Promise.resolve(kept));
-    return (texts[sha] = api('/git/blobs/' + sha, true).then(function (text) { store.set(key, text); return text; }, function (err) { delete texts[sha]; throw err; }));
+  // A file by its sha: from this visit's memory, else the kept copy, else GitHub once (and kept). When GitHub cannot
+  // be asked, the version of the file kept last is shown, with the time it was kept (keptAt).
+  var texts = {};    // book:sha -> promise of its text, this visit
+  var keptAt = {};   // book:sha -> when the version shown was kept, for a page shown while GitHub cannot be asked
+  var offline = null;   // { why, retry }: GitHub could not be asked this visit, the books come from the kept copy
+  function blob(book, sha, name) {
+    var key = book + ':' + sha;
+    if (texts[key]) return texts[key];
+    return (texts[key] = kept.file(book, sha).then(function (v) {
+      if (v) { keptAt[key] = v.at; return v.text; }
+      return api('/git/blobs/' + sha, true).then(function (text) {
+        delete keptAt[key];
+        kept.put(book, name, sha, text);
+        return text;
+      }, function (err) {
+        if (!name || err instanceof SignInError && !err.message) throw err;
+        return kept.name(book, name).then(function (n) { return n && kept.file(book, n.sha); }).then(function (old) {
+          if (!old) throw err;
+          if (!offline) offline = { why: why(err), retry: Math.max(waitUntil, Date.now() + 60000) };
+          keptAt[key] = old.at;
+          return old.text;
+        });
+      });
+    }).catch(function (err) { delete texts[key]; throw err; }));
   }
 
   function nav(book) {
     if (navs[book]) return Promise.resolve(navs[book]);
     return listing(book).then(function (files) {
       if (!files['nav.json']) throw new Error('This book has no menu.');
-      return blob(book, files['nav.json']);
+      return blob(book, files['nav.json'], 'nav.json');
     }).then(function (text) { return (navs[book] = JSON.parse(text)); });
   }
 
-  // A book's pages downloaded quietly once its first page is shown, so the next pages open at once: once a visit, only
-  // pages small enough to keep (PREFETCH_MAX), and stopped as soon as the browser's store is full, a read fails or the
-  // tab is hidden. (Until 2026-12-28 every file of the book was read again at every page shown when the book was larger
-  // than the store: the viewer book, 295 files and 86 MB, cost about 300 of GitHub's 5,000 requests an hour a page.)
-  var PREFETCH_MAX = 150000, prefetched = {};
-  function prefetch(book) {
-    if (prefetched[book]) return;
-    prefetched[book] = true;
-    var files = listings[book] || {}, sizes = sizesOf(book);
-    Object.keys(files).reduce(function (p, name) {
-      return p.then(function (go) {
-        if (!go || document.hidden) return false;
-        var key = 'bb:' + book + ':' + files[name];
-        if (store.get(key) !== null) return true;
-        if (!/\.(md|html|json)$/.test(name) || !(sizes[name] <= PREFETCH_MAX)) return true;
-        return blob(book, files[name]).then(function () { return store.get(key) !== null; });   // not kept: the store is full, so no more
+  // Every book's files read ahead quietly once a page is shown, so any page opens at once and stays readable while
+  // GitHub cannot be asked: the open book first, then the others; only files not kept in their current version (after
+  // the first fill, the few changed since: about 100 a day across all books in December 2026). Three at a time; stopped
+  // when the tab is hidden, GitHub refuses, the browser's store will not take more, a visit has asked READ_AHEAD_MAX, or
+  // GitHub's allowance left (shared by every page reading with the owner's tokens) falls under KEEP_FREE. (Until
+  // 2026-12-28 every file of a book larger than localStorage was read again at every page shown: the viewer book,
+  // 295 files and 86 MB, cost about 300 of GitHub's 5,000 requests an hour a page.)
+  var READ_AHEAD_MAX = 400, KEEP_FREE = 2500, readAhead = false;
+  function readAll(first) {
+    if (readAhead || offline || !shelfNow || !shelfNow.files) return;
+    readAhead = true;
+    var all = shelfNow.files, order = [first].concat(shelfNow.books.filter(function (b) { return b !== first; })), asked = 0;
+    try { if (navigator.storage && navigator.storage.persist && !/Firefox\//.test(navigator.userAgent)) navigator.storage.persist(); } catch (e) { /* best effort */ }
+    function go() { return !document.hidden && !offline && asked < READ_AHEAD_MAX && remaining > KEEP_FREE; }
+    order.reduce(function (p, book) {
+      return p.then(function (on) {
+        if (!on || !go()) return false;
+        return kept.has(book).then(function (have) {
+          var files = all[book] || {}, todo = Object.keys(files).filter(function (n) { return /\.(md|html|json)$/.test(n) && have[n] !== files[n]; });
+          function lane() {
+            if (!todo.length) return Promise.resolve(true);
+            if (!go()) return Promise.resolve(false);
+            var n = todo.shift(), sha = files[n];
+            asked++;
+            // Not through blob(): nothing of it stays in this visit's memory, only in the kept copy.
+            return api('/git/blobs/' + sha, true).then(function (text) { return kept.put(book, n, sha, text); }).then(function (ok) { return ok ? lane() : false; }, function () { return false; });
+          }
+          return Promise.all([lane(), lane(), lane()]).then(function (r) { return r.every(Boolean); });
+        });
       });
-    }, Promise.resolve(true)).catch(function () { /* fetched when opened */ });
+    }, Promise.resolve(true)).catch(function () { /* read when opened */ });
   }
-  function sizesOf(book) { return (shelfNow && shelfNow.sizes && shelfNow.sizes[book]) || {}; }   // name -> bytes (none without the tree: nothing read ahead)
 
   function signedIn(on) {
     $('signin').hidden = on;
@@ -234,6 +379,7 @@
         var titles = {};
         list.forEach(function (b, i) { if (navList[i]) titles[b] = navList[i].title; });
         titlesDone = true;
+        if (offline) return;   // some books may not be kept: the menu keeps the titles it has
         var text = JSON.stringify(titles);
         if (text !== store.get('bb-titles')) store.set('bb-titles', text);
         if (!$('books-menu').hidden) $('books-menu').innerHTML = menuHtml();
@@ -326,10 +472,20 @@
       var files = listings[book];
       var file = files[name + '.md'] ? name + '.md' : files[name + '.html'] ? name + '.html' : null;
       if (!file) throw new Error('There is no page "' + name + '" in this book.');
-      return blob(book, files[file]).then(function (text) {
+      return blob(book, files[file], file).catch(function (err) {
+        if (err instanceof SignInError || !err.why) throw err;
+        throw new Error('This page is not kept in this browser yet, and it cannot be read now: ' + err.why + '.');
+      }).then(function (text) {
         if (id !== current) return;
         $('side').innerHTML = contents(book, n, name);
         $('main').innerHTML = file.slice(-3) === '.md' ? marked.parse(text) : text;
+        var at = keptAt[book + ':' + files[file]];
+        if (offline && at) {
+          var line = document.createElement('p');
+          line.className = 'kept-note';
+          line.textContent = 'Shown from the copy kept in this browser on ' + new Date(at).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) + ': ' + offline.why + '.';
+          $('main').insertBefore(line, $('main').firstChild);
+        }
         headingIds();
         shownPage = book + '/' + name;
         shownBy = id;
@@ -348,7 +504,7 @@
         scrollToHeading(anchor);
         hereInView();
         show();
-        readTitles().then(function () { prefetch(book); });
+        readTitles().then(function () { readAll(book); });
       });
     });
   }
@@ -356,7 +512,8 @@
   function route() {
     var id = ++current, parts, anchor;
     closeBooks();
-    if (!store.get('bb-repo') || !store.get('bb-token')) return signIn('');
+    if (!store.get('bb-repo') || !store.get('bb-token')) { clearKept(); return signIn(''); }
+    if (offline && Date.now() > offline.retry) forget();   // GitHub asked again, at most once a minute
     try {
       var hash = location.hash.replace(/^#\/?/, ''), at = hash.indexOf('#');
       if (at >= 0) { anchor = decodeURIComponent(hash.slice(at + 1)); hash = hash.slice(0, at); }
@@ -411,6 +568,7 @@
   }
 
   function start() {
+    clearPages();   // the localStorage copies of before 2026-12-28; the pages are kept in IndexedDB now
     $('signin').addEventListener('submit', function (e) {
       e.preventDefault();
       store.set('bb-repo', $('repo').value.trim().replace(/^https:\/\/github\.com\//, '').replace(/\/+$/, ''));
@@ -421,9 +579,7 @@
     });
     $('signout').addEventListener('click', function () {
       store.del('bb-token');
-      clearPages();
-      store.del('bb-titles');
-      store.del('bb-tree');
+      clearKept();
       forget();
       current++;
       signIn('');
