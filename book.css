@@ -70,7 +70,7 @@ main th { font-weight: normal; color: #888; font-size: 13px; border-bottom-color
 main code { font: 13px Menlo, Consolas, "Liberation Mono", monospace; background: #f6f8fa; padding: 1px 4px; border-radius: 3px; }
 main pre { background: #f6f8fa; padding: 10px 12px; overflow-x: auto; border-radius: 4px; }
 main pre code { background: none; padding: 0; }
-main img { max-width: 100%; }
+main img { max-width: 100%; height: auto; }   /* a picture narrowed to the column keeps its proportions */
 .note { color: var(--grey); }
 
 @media (max-width: 760px) {
