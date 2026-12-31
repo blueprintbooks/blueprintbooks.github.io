@@ -2,7 +2,11 @@
 // request to GitHub's API (each one spends the token owner's hourly allowance, shared by every page and tool reading
 // with their tokens). Fails when a step asks more than its limit.
 //
-//   BB_REPO=<owner/repository> BB_TOKEN=<read-only token> node tests/reads.js [--site URL] [--book NAME] [--fill]
+//   node tests/reads.js --data <clone of the books' repository> [--site URL] [--book NAME] [--fill]
+//   BB_REPO=<owner/repository> BB_TOKEN=<read-only token> node tests/reads.js --live [...]
+// By default GitHub is played from the clone: the listing from its git tree at HEAD, each file by its sha, the listing
+// answered 304 while its etag matches, so a run makes no request to GitHub at all; the clone is brought up to date only
+// when asked (git pull in it). --live asks the real GitHub, as a visitor's browser does.
 //     [--local]         (plays this folder's page, served on this machine, in place of the live site)
 //     [--profile DIR]   (a profile kept from an earlier run, already filled: the first step is then an ordinary visit)
 //
@@ -26,8 +30,11 @@ const LOCAL = args.includes('--local');   // the page as it is in this folder, s
 const BOOK = opt('--book', 'viewer');
 const FILL = args.includes('--fill');
 const PROFILE = opt('--profile', '');   // a browser profile kept from an earlier run: its first step is then a visit
-const REPO = process.env.BB_REPO, TOKEN = process.env.BB_TOKEN;
-if (!REPO || !TOKEN) { console.error('BB_REPO and BB_TOKEN are needed'); process.exit(2); }
+const LIVE = args.includes('--live');   // ask the real GitHub (spends the token owner's allowance); else played
+const DATA = opt('--data', process.env.BB_DATA || '');   // a clone of the books' repository, for the played GitHub
+const REPO = process.env.BB_REPO || 'books/books', TOKEN = process.env.BB_TOKEN || 'played';
+if (LIVE && !(process.env.BB_REPO && process.env.BB_TOKEN)) { console.error('--live needs BB_REPO and BB_TOKEN'); process.exit(2); }
+if (!LIVE && !(DATA && fs.existsSync(path.join(DATA, '.git')))) { console.error('the played GitHub needs a clone of the books\' repository: --data DIR or BB_DATA'); process.exit(2); }
 
 const READ_AHEAD_MAX = 400;
 // Limits, counted requests (304 apart): listing 1, the books' menus about one per book, the page 1, read-ahead its cap.
@@ -69,6 +76,39 @@ async function quiet(c, ms, cap) {
   }
 }
 
+// GitHub's API played from a clone of the books' repository: what the page asks (the git tree, blobs, a folder's
+// contents) answered as GitHub answers it, with the allowance headers of an untouched hour.
+function playedGitHub(dir) {
+  const { execFileSync } = require('child_process');
+  const git = (...a) => execFileSync('git', ['-C', dir, ...a], { maxBuffer: 1 << 30 });
+  const head = git('rev-parse', 'HEAD').toString().trim(), etag = 'W/"' + head + '"';
+  const entries = git('ls-tree', '-r', '-t', '-l', '-z', 'HEAD').toString().split('\0').filter(Boolean).map(l => {
+    const [meta, p] = l.split('\t'), [mode, type, sha, size] = meta.split(/\s+/);
+    return type === 'blob' ? { path: p, mode, type, sha, size: +size } : { path: p, mode, type, sha };
+  });
+  const tree = JSON.stringify({ sha: head, truncated: false, tree: entries });
+  const base = { 'access-control-allow-origin': '*', 'access-control-expose-headers': 'ETag, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After',
+    'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '5000', 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 3600) };
+  return req => {
+    const u = new URL(req.url()), m = /^\/repos\/[^/]+\/[^/]+(\/.*)$/.exec(u.pathname), p = m ? m[1] : '';
+    if (req.method() === 'OPTIONS') return { status: 204, headers: { ...base, 'access-control-allow-headers': 'authorization, accept, if-none-match' } };
+    if (p === '/git/trees/HEAD') {
+      if (req.headers()['if-none-match'] === etag) return { status: 304, headers: { ...base, etag } };
+      return { status: 200, headers: { ...base, etag, 'content-type': 'application/json' }, body: tree };
+    }
+    let b = /^\/git\/blobs\/([0-9a-f]{40})$/.exec(p);
+    if (b) { try { return { status: 200, headers: { ...base, 'content-type': 'text/plain' }, body: git('cat-file', 'blob', b[1]) }; } catch (e) { return { status: 404, headers: base, body: '{}' }; } }
+    b = /^\/contents\/(.*)$/.exec(p);
+    if (b) {
+      const folder = decodeURIComponent(b[1]).replace(/\/$/, ''), depth = folder ? folder.split('/').length + 1 : 1;
+      const items = entries.filter(e => e.path.split('/').length === depth && (!folder || e.path.startsWith(folder + '/')))
+        .map(e => ({ name: e.path.split('/').pop(), path: e.path, sha: e.sha, type: e.type === 'tree' ? 'dir' : 'file' }));
+      return { status: 200, headers: { ...base, 'content-type': 'application/json' }, body: JSON.stringify(items) };
+    }
+    return { status: 404, headers: base, body: '{"message":"Not Found"}' };
+  };
+}
+
 function serve() {   // this folder's files on a free local port
   const http = require('http'), root = path.join(__dirname, '..');
   const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
@@ -86,9 +126,13 @@ function serve() {   // this folder's files on a free local port
   if (server) SITE = 'http://127.0.0.1:' + server.address().port + '/';
   const dir = PROFILE || fs.mkdtempSync(path.join(os.tmpdir(), 'bb-reads-'));
   const ctx = await chromium.launchPersistentContext(dir, { args: ['--disable-dev-shm-usage'], proxy: process.env.HTTPS_PROXY ? { server: process.env.HTTPS_PROXY, bypass: '127.0.0.1' } : undefined });
-  // Requests to GitHub are made from Node with the page's own headers (the proxy of a cloud session adds its credential
+  // Live, requests to GitHub are made from Node with the page's own headers (the proxy of a cloud session adds its credential
   // there, not to the browser's own requests); the page sees GitHub's answers unchanged.
-  await ctx.route('https://api.github.com/**', async route => { try { await route.fulfill({ response: await route.fetch() }); } catch (e) { await route.abort(); } });
+  const played = LIVE ? null : playedGitHub(DATA);
+  await ctx.route('https://api.github.com/**', async route => {
+    try { await route.fulfill(played ? played(route.request()) : { response: await route.fetch() }); } catch (e) { await route.abort(); }
+  });
+  console.log(played ? 'GitHub played from ' + DATA + ' (no request reaches GitHub)' : 'GitHub asked live');
   const c = counter(ctx);
   const page = ctx.pages()[0] || await ctx.newPage();
   page.on('crash', () => { console.log('WRONG the page crashed'); process.exit(1); });

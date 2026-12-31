@@ -16,7 +16,8 @@ browser with a read-only GitHub token, which the visitor types once (a password 
   `handlers.js` refuses a failure handler that swallows a failure in silence: each one passes it on, shows it, or notes
   it with `note()` in `window.bbFailures`, where a test reads it. `reads.js` plays the page in a browser, signed in with
   a real token and the real books, and counts the requests to GitHub's API (the token owner's hourly allowance): a first
-  visit, a reload, ten pages and the index, each against its limit; `--fill` reloads until every page is kept and then
+  visit, a reload, ten pages and the index, each against its limit, with GitHub played from a clone of the books (no
+  request reaches GitHub; `--live` asks the real one); `--fill` reloads until every page is kept and then
   checks that a reload costs nothing GitHub counts.
 
 The token is kept in the browser's storage for this origin, which every Pages site of the organisation shares
