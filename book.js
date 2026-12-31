@@ -14,17 +14,26 @@
 (function () {
   'use strict';
   var API = 'https://api.github.com/repos/';
+  // Every failure the page handles quietly is noted here, where a test or a look in the browser's console can read it
+  // (window.bbFailures, the last 100, each { at, where, message }): a refused store or request must never look like
+  // success. What a reader must know is shown on the page by fail() or the line over a page from the kept copy.
+  var failures = window.bbFailures = [];
+  function note(where, err) {
+    failures.push({ at: new Date().toISOString(), where: where, message: String(err && (err.message || err.name) || err || 'failed') });
+    if (failures.length > 100) failures.shift();
+  }
   var $ = function (id) { return document.getElementById(id); };
   var store = {
-    get: function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    get: function (k) { try { return localStorage.getItem(k); } catch (e) { note('localStorage read ' + k, e); return null; } },
     set: function (k, v) {
       try { localStorage.setItem(k, v); return true; } catch (e) {
+        note('localStorage write ' + k + ' (' + v.length + ' characters)', e);
         if (k.slice(0, 3) === 'bb:') return false;  // a page not kept: read again next time
-        try { clearPages(); localStorage.setItem(k, v); return true; } catch (e2) { return false; }
+        try { clearPages(); localStorage.setItem(k, v); return true; } catch (e2) { note('localStorage write ' + k + ', again after clearing', e2); return false; }
       }
     },
-    del: function (k) { try { localStorage.removeItem(k); } catch (e) { /* nothing kept */ } },
-    keys: function () { try { return Object.keys(localStorage); } catch (e) { return []; } }
+    del: function (k) { try { localStorage.removeItem(k); } catch (e) { note('localStorage remove ' + k, e); } },
+    keys: function () { try { return Object.keys(localStorage); } catch (e) { note('localStorage keys', e); return []; } }
   };
   // The kept copy: IndexedDB (localStorage holds about 5 MB, the books about 160 MB). files: '<book>:<sha>' ->
   // { text, at }; names: '<book>/<name>' -> { sha, at }, the version of each file kept, so a page whose newer version
@@ -42,8 +51,8 @@
             ['files', 'names'].forEach(function (n) { if (!d.objectStoreNames.contains(n)) d.createObjectStore(n); });
           };
           rq.onsuccess = function () { resolve(rq.result); };
-          rq.onerror = rq.onblocked = function () { resolve(null); };
-        } catch (e) { resolve(null); }
+          rq.onerror = rq.onblocked = function (ev) { note('IndexedDB open (' + ev.type + ')', rq.error || ev.type); resolve(null); };
+        } catch (e) { note('IndexedDB open', e); resolve(null); }
       }));
     }
     function run(stores, mode, work) {
@@ -51,9 +60,14 @@
         if (!d) return null;
         return new Promise(function (resolve) {
           var tx, out;
-          try { tx = d.transaction(stores, mode); } catch (e) { return resolve(null); }
+          try { tx = d.transaction(stores, mode); } catch (e) { note('IndexedDB ' + mode + ' ' + stores, e); return resolve(null); }
           tx.oncomplete = function () { resolve(out === undefined ? true : out); };
-          tx.onerror = tx.onabort = function () { resolve(null); };
+          var noted = false;   // an error aborts the transaction: one note for both
+          tx.onerror = tx.onabort = function (ev) {
+            if (!noted) note('IndexedDB ' + mode + ' ' + stores + ' (' + ev.type + ')', tx.error || ev.type);
+            noted = true;
+            resolve(null);
+          };
           out = work(tx);
           if (out && typeof out === 'object' && 'onsuccess' in out) { var rq = out; out = undefined; rq.onsuccess = function () { out = rq.result === undefined ? null : rq.result; }; }
         });
@@ -191,16 +205,18 @@
   function readShelf() {
     if (shelf) return shelf;
     var last = null;
-    try { last = JSON.parse(store.get('bb-tree')); } catch (e) { last = null; }
+    try { last = JSON.parse(store.get('bb-tree')); } catch (e) { note('kept listing unreadable', e); last = null; }
     if (last && last.repo !== store.get('bb-repo')) last = null;
     var ask = function (tag) { return api('/git/trees/HEAD?recursive=1', false, tag); };
     var cut = function (err) { return err instanceof SignInError && !err.message || !last || !last.books; };
     return (shelf = ask(last && last.etag || '').catch(function (err) {
       if (err instanceof SignInError || err.why || !last) throw err;
+      note('listing asked again without its etag', err);
       return ask('');   // the conditional request refused on its way (not by GitHub): asked plainly
     }).catch(function (err) {
       // GitHub refused or could not be reached: the books as last read, shown from the kept copy.
       if (cut(err)) throw err;
+      note('listing from the kept copy', err);
       offline = { why: why(err), retry: Math.max(waitUntil, Date.now() + 60000) };
       return 'last';
     }).then(function (d) {
@@ -267,6 +283,7 @@
         return text;
       }, function (err) {
         if (!name || err instanceof SignInError && !err.message) throw err;
+        note('page ' + book + '/' + name + ' from the kept copy', err);
         return kept.name(book, name).then(function (n) { return n && kept.file(book, n.sha); }).then(function (old) {
           if (!old) throw err;
           if (!offline) offline = { why: why(err), retry: Math.max(waitUntil, Date.now() + 60000) };
@@ -297,7 +314,7 @@
     if (readAhead || offline || !shelfNow || !shelfNow.files) return;
     readAhead = true;
     var all = shelfNow.files, order = [first].concat(shelfNow.books.filter(function (b) { return b !== first; })), asked = 0;
-    try { if (navigator.storage && navigator.storage.persist && !/Firefox\//.test(navigator.userAgent)) navigator.storage.persist(); } catch (e) { /* best effort */ }
+    try { if (navigator.storage && navigator.storage.persist && !/Firefox\//.test(navigator.userAgent)) navigator.storage.persist(); } catch (e) { note('storage.persist', e); }
     function go() { return !document.hidden && !offline && asked < READ_AHEAD_MAX && remaining > KEEP_FREE; }
     order.reduce(function (p, book) {
       return p.then(function (on) {
@@ -310,12 +327,12 @@
             var n = todo.shift(), sha = files[n];
             asked++;
             // Not through blob(): nothing of it stays in this visit's memory, only in the kept copy.
-            return api('/git/blobs/' + sha, true).then(function (text) { return kept.put(book, n, sha, text); }).then(function (ok) { return ok ? lane() : false; }, function () { return false; });
+            return api('/git/blobs/' + sha, true).then(function (text) { return kept.put(book, n, sha, text); }).then(function (ok) { return ok ? lane() : false; }, function (err) { note('read-ahead ' + book + '/' + n, err); return false; });
           }
           return Promise.all([lane(), lane(), lane()]).then(function (r) { return r.every(Boolean); });
         });
       });
-    }, Promise.resolve(true)).catch(function () { /* read when opened */ });
+    }, Promise.resolve(true)).catch(function (err) { note('read-ahead', err); });   // the rest read when opened
   }
 
   function signedIn(on) {
@@ -337,6 +354,7 @@
 
   function fail(id, err) {
     if (id !== current) return;
+    note('shown on the page', err);
     shownPage = null;
     if (err instanceof SignInError) return signIn(err.message);
     $('main').innerHTML = '<p class="note">' + esc(err.message || err) + '</p>';
@@ -366,7 +384,7 @@
   // shown, so the menu opens at once with what is kept and changes only if a book was added, renamed or removed.
   var titlesRead = null;  // this visit's reading of the titles, started once
   var titlesDone = false; // and finished
-  function keptTitles() { try { return JSON.parse(store.get('bb-titles')) || {}; } catch (e) { return {}; } }
+  function keptTitles() { try { return JSON.parse(store.get('bb-titles')) || {}; } catch (e) { note('kept titles unreadable', e); return {}; } }
   function menuHtml() {
     var titles = keptTitles(), html = '';
     Object.keys(titles).sort(function (x, y) { return titles[x].localeCompare(titles[y]); }).forEach(function (b) { html += '<a href="' + href(b) + '"' + (b === shown ? ' class="open"' : '') + '>' + esc(titles[b]) + '</a>'; });
@@ -375,7 +393,7 @@
   function readTitles() {
     if (titlesRead) return titlesRead;
     return (titlesRead = shelfList().then(function (list) {
-      return Promise.all(list.map(function (b) { return nav(b).catch(function () { return null; }); })).then(function (navList) {
+      return Promise.all(list.map(function (b) { return nav(b).catch(function (err) { note('menu of ' + b, err); return null; }); })).then(function (navList) {
         var titles = {};
         list.forEach(function (b, i) { if (navList[i]) titles[b] = navList[i].title; });
         titlesDone = true;
@@ -384,7 +402,7 @@
         if (text !== store.get('bb-titles')) store.set('bb-titles', text);
         if (!$('books-menu').hidden) $('books-menu').innerHTML = menuHtml();
       });
-    }).catch(function () { titlesRead = null; }));
+    }).catch(function (err) { note('books menu', err); titlesRead = null; }));
   }
 
   // Headings get the ids GitHub gives them, so links to a section of a page (#a-heading) find it.
@@ -421,7 +439,7 @@
     if (anchor) {
       try {
         el = main.querySelector('[id="' + CSS.escape(anchor) + '"]') || main.querySelector('[id="' + CSS.escape(anchor.toLowerCase()) + '"]');
-      } catch (e) { el = null; }
+      } catch (e) { note('heading ' + anchor, e); el = null; }
     }
     if (el) el.scrollIntoView(); else window.scrollTo(0, 0);
   }
@@ -624,7 +642,7 @@
       if (!h || h.charAt(0) !== '#' || h.charAt(1) === '/') return;
       e.preventDefault();
       var anchor;
-      try { anchor = decodeURIComponent(h.slice(1)); } catch (err) { anchor = h.slice(1); }
+      try { anchor = decodeURIComponent(h.slice(1)); } catch (err) { note('link ' + h, err); anchor = h.slice(1); }
       if (shownPage && shownBy === current) history.replaceState(null, '', '#/' + shownPage.split('/').map(encodeURIComponent).join('/') + '#' + encodeURIComponent(anchor));
       scrollToHeading(anchor);
     });
