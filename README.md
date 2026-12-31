@@ -12,6 +12,12 @@ browser with a read-only GitHub token, which the visitor types once (a password 
   page named as the page shows as that page alone). `#/<book>/<page>#<heading>` opens a page at a heading (GitHub's heading ids), a link
   `#<heading>` in a page scrolls to it, and an HTML page's own scripts run (a figure drawn by the page). Every book's pages are read ahead quietly and kept in the browser (IndexedDB, about 160 MB for all books), across visits and reloads; after the first visits only the pages changed since are read. When GitHub cannot be asked (its hourly allowance spent, no connection, the token not accepted), the pages are shown from the kept copy, with one line over the page saying so and when it was kept. Sign-out, or a visit with no token, clears it.
 - `marked.min.js`: marked 12.0.2 (MIT licence), turns the Markdown pages into HTML.
+- `tests/`: the release check, run before every push to main (`.githooks/pre-push` calls `tests/release-check.sh`).
+  `handlers.js` refuses a failure handler that swallows a failure in silence: each one passes it on, shows it, or notes
+  it with `note()` in `window.bbFailures`, where a test reads it. `reads.js` plays the page in a browser, signed in with
+  a real token and the real books, and counts the requests to GitHub's API (the token owner's hourly allowance): a first
+  visit, a reload, ten pages and the index, each against its limit; `--fill` reloads until every page is kept and then
+  checks that a reload costs nothing GitHub counts.
 
 The token is kept in the browser's storage for this origin, which every Pages site of the organisation shares
 (`https://blueprintbooks.github.io/<repository>/`). So the organisation has no other Pages site.

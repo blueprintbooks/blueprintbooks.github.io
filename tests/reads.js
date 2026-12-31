@@ -1,0 +1,162 @@
+// Read-count test: plays the reader on the live site, signed in with a real token and the real books, and counts every
+// request to GitHub's API (each one spends the token owner's hourly allowance, shared by every page and tool reading
+// with their tokens). Fails when a step asks more than its limit.
+//
+//   BB_REPO=<owner/repository> BB_TOKEN=<read-only token> node tests/reads.js [--site URL] [--book NAME] [--fill]
+//     [--local]         (plays this folder's page, served on this machine, in place of the live site)
+//     [--profile DIR]   (a profile kept from an earlier run, already filled: the first step is then an ordinary visit)
+//
+// Steps, each in one browser profile kept across them (as a visitor's own browser):
+//   first visit   the book's first page in an empty profile: the listing, every menu, the page, and the read-ahead
+//   reloads       the same page reloaded until the read-ahead has nothing left to read (--fill), else one reload
+//   pages         ten pages of the book stepped with the right arrow
+//   index         the site's own address (#/), a new visit
+//   steady reload a reload once everything is kept
+// The read-ahead reads at most READ_AHEAD_MAX files a visit until every page is kept; the limits allow for it.
+// A request GitHub answers 304 (not changed) is counted apart: GitHub does not charge it.
+// Also fails when the page notes a failure (window.bbFailures, see book.js: note) other than GitHub's own refusals.
+'use strict';
+const { chromium } = require('playwright');
+const fs = require('fs'), os = require('os'), path = require('path');
+
+const args = process.argv.slice(2);
+const opt = (k, d) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : d; };
+let SITE = opt('--site', 'https://blueprintbooks.github.io/');
+const LOCAL = args.includes('--local');   // the page as it is in this folder, served here, before it is released
+const BOOK = opt('--book', 'viewer');
+const FILL = args.includes('--fill');
+const PROFILE = opt('--profile', '');   // a browser profile kept from an earlier run: its first step is then a visit
+const REPO = process.env.BB_REPO, TOKEN = process.env.BB_TOKEN;
+if (!REPO || !TOKEN) { console.error('BB_REPO and BB_TOKEN are needed'); process.exit(2); }
+
+const READ_AHEAD_MAX = 400;
+// Limits, counted requests (304 apart): listing 1, the books' menus about one per book, the page 1, read-ahead its cap.
+const LIMIT = {
+  first: READ_AHEAD_MAX + 100,   // tree + every nav.json (64 books in December 2026) + page + read-ahead
+  reload: READ_AHEAD_MAX + 5,    // while filling: tree (304) + read-ahead
+  page: 2,                       // a page step: its file once, if not read ahead yet
+  index: READ_AHEAD_MAX + 5,
+  steady: 2                      // everything kept: the tree, answered 304
+};
+
+function counter(ctx) {
+  const c = { n: 0, notModified: 0, kinds: {}, inflight: 0, last: Date.now() };
+  ctx.on('request', r => { if (r.url().startsWith('https://api.github.com/')) { c.inflight++; c.last = Date.now(); } });
+  ctx.on('framenavigated', f => { if (!f.parentFrame()) c.inflight = 0; });   // the page reloaded: its open requests are gone
+  const done = r => { if (r.url().startsWith('https://api.github.com/')) { c.inflight--; c.last = Date.now(); } };
+  ctx.on('requestfinished', async r => {
+    if (!r.url().startsWith('https://api.github.com/')) return;
+    const resp = await r.response();
+    const st = resp ? resp.status() : 0, u = new URL(r.url()).pathname;
+    const kind = /\/git\/trees\//.test(u) ? 'tree' : /\/git\/blobs\//.test(u) ? 'blob' : /\/contents\//.test(u) ? 'contents' : 'other';
+    if (st === 304) c.notModified++; else { c.n++; c.kinds[kind] = (c.kinds[kind] || 0) + 1; }
+    if (st >= 400) c.kinds['status ' + st] = (c.kinds['status ' + st] || 0) + 1;
+    done(r);
+  });
+  ctx.on('requestfailed', done);
+  c.reset = () => { c.inflight = 0; };
+  c.take = () => { const out = { n: c.n, notModified: c.notModified, kinds: c.kinds }; c.n = 0; c.notModified = 0; c.kinds = {}; return out; };
+  return c;
+}
+
+async function quiet(c, ms, cap) {
+  const t0 = Date.now();
+  await new Promise(r => setTimeout(r, 500));
+  while (Date.now() - t0 < cap) {
+    const idle = Date.now() - c.last;
+    if (c.inflight <= 0 && idle > ms || idle > 30000) return;   // a request cut by a reload may never report its end
+    await new Promise(r => setTimeout(r, 250));
+  }
+}
+
+function serve() {   // this folder's files on a free local port
+  const http = require('http'), root = path.join(__dirname, '..');
+  const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+  const server = http.createServer((req, res) => {
+    const file = path.join(root, decodeURIComponent(new URL(req.url, 'http://x').pathname).replace(/\/$/, '/index.html'));
+    if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); return res.end(); }
+    res.writeHead(200, { 'Content-Type': types[path.extname(file)] || 'application/octet-stream' });
+    fs.createReadStream(file).pipe(res);
+  });
+  return new Promise(r => server.listen(0, '127.0.0.1', () => r(server)));
+}
+
+(async () => {
+  const server = LOCAL ? await serve() : null;
+  if (server) SITE = 'http://127.0.0.1:' + server.address().port + '/';
+  const dir = PROFILE || fs.mkdtempSync(path.join(os.tmpdir(), 'bb-reads-'));
+  const ctx = await chromium.launchPersistentContext(dir, { args: ['--disable-dev-shm-usage'], proxy: process.env.HTTPS_PROXY ? { server: process.env.HTTPS_PROXY, bypass: '127.0.0.1' } : undefined });
+  // Requests to GitHub are made from Node with the page's own headers (the proxy of a cloud session adds its credential
+  // there, not to the browser's own requests); the page sees GitHub's answers unchanged.
+  await ctx.route('https://api.github.com/**', async route => { try { await route.fulfill({ response: await route.fetch() }); } catch (e) { await route.abort(); } });
+  const c = counter(ctx);
+  const page = ctx.pages()[0] || await ctx.newPage();
+  page.on('crash', () => { console.log('WRONG the page crashed'); process.exit(1); });
+  const results = [], fails = [];
+  const record = (step, limit, r) => {
+    results.push({ step, limit, ...r });
+    const ok = r.n <= limit;
+    if (!ok) fails.push(step);
+    console.log((ok ? 'ok    ' : 'WRONG ') + step.padEnd(22) + String(r.n).padStart(5) + ' requests (limit ' + limit + ')' + (r.notModified ? ', ' + r.notModified + ' answered 304' : '') + '  ' + JSON.stringify(r.kinds));
+  };
+  const failures = async () => page.evaluate(() => Array.isArray(window.bbFailures) ? window.bbFailures.slice() : null);
+  const settle = () => quiet(c, 6000, 300000);
+  const step = s => process.stderr.write('.. ' + s + ' (' + c.inflight + ' open)\n');
+
+  step('open');
+  await page.goto(SITE + '#/' + BOOK);
+  await page.evaluate(([r, t]) => { localStorage.setItem('bb-repo', r); localStorage.setItem('bb-token', t); }, [REPO, TOKEN]);
+  c.take();
+  await page.reload();
+  await page.waitForSelector('#main h1, #main p.note', { timeout: 120000 });
+  await settle();
+  record('first visit', LIMIT.first, c.take());
+
+  for (let i = 1; ; i++) {
+    step('reload ' + i);
+    await page.reload();
+    await page.waitForSelector('#main h1, #main p.note', { timeout: 120000 });
+    await settle();
+    const r = c.take();
+    record('reload ' + i, r.kinds.blob ? LIMIT.reload : LIMIT.steady, r);
+    if (!FILL || !r.kinds.blob || i >= 10) break;
+  }
+
+  step('pages');
+  for (let i = 1; i <= 10; i++) {
+    const before = await page.evaluate(() => location.hash);
+    await page.keyboard.press('ArrowRight');
+    await page.waitForFunction(h => location.hash !== h, before);
+    await page.waitForSelector('#main h1, #main p.note', { timeout: 60000 });
+    await quiet(c, 1500, 60000);
+    record('page ' + i + ' ' + (await page.evaluate(() => location.hash)).slice(0, 40), LIMIT.page, c.take());
+  }
+
+  step('index');
+  await page.goto(SITE);
+  await page.reload();   // a new visit at the site's own address
+  await page.waitForSelector('#main h1, #main p.note', { timeout: 120000 });
+  await settle();
+  record('index ' + (await page.evaluate(() => location.hash)), LIMIT.index, c.take());
+
+  if (FILL) {
+    await page.reload();
+    await page.waitForSelector('#main h1, #main p.note', { timeout: 120000 });
+    await settle();
+    record('steady reload', LIMIT.steady, c.take());
+  }
+
+  const list = await failures();
+  if (!list) { fails.push('no failure list'); console.log('WRONG the page keeps no failure list (window.bbFailures)'); }
+  const noted = (list || []).filter(f => !/allowance|answered 40[34]|429/.test(f.message || ''));
+  if (noted.length) { fails.push('failures noted'); console.log('WRONG the page noted failures:'); noted.slice(0, 20).forEach(f => console.log('   ', JSON.stringify(f))); }
+  else console.log('ok    no failure noted by the page');
+  const kept = await page.evaluate(() => new Promise(res => { const rq = indexedDB.open('bb'); rq.onsuccess = () => { try { const t = rq.result.transaction('names').objectStore('names').count(); t.onsuccess = () => res(t.result); } catch (e) { res(-1); } }; rq.onerror = () => res(-2); }));
+  const est = await page.evaluate(() => navigator.storage && navigator.storage.estimate ? navigator.storage.estimate() : null);
+  console.log('kept: ' + kept + ' files' + (est ? ', ' + Math.round(est.usage / 1e6) + ' MB used of ' + Math.round(est.quota / 1e6) + ' MB' : ''));
+  await ctx.close();
+  if (!PROFILE) fs.rmSync(dir, { recursive: true, force: true });
+  if (server) server.close();
+  if (fails.length) { console.log('WRONG: ' + fails.join(', ')); process.exit(1); }
+  console.log('all ok');
+})().catch(e => { console.error(e); process.exit(1); });

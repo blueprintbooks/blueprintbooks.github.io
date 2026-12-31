@@ -1,0 +1,4 @@
+#!/bin/sh
+# Before a push to main: the release check (tests/release-check.sh). Git hands the refs being pushed on the input.
+if grep -q ' refs/heads/main '; then exec sh "$(git rev-parse --show-toplevel)/tests/release-check.sh"; fi
+exit 0
