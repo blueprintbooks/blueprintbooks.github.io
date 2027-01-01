@@ -378,14 +378,14 @@
   // 295 files and 86 MB, cost about 300 of GitHub's 5,000 requests an hour a page.)
   //
   // Packs: when many pages are not kept (a first visit, a new browser, after sign-out), they are read
-  // from the packs of the books' repository, its branch packs (built every few hours by the repository's workflow with
+  // from the packs of the books' repository, its branch packs (built every three hours by the repository's workflow with
   // tools/packs.py): navs.json with every book's menu, and about a dozen packs of about 24 MB holding all the pages,
   // each a JSON object {git blob sha: text}, listed in index.json. A pack is read only when it holds at least
   // PACK_WANT pages not kept in their current version; pages changed after the packs were built, and any page the packs
   // lack, are read one by one as before. So a first visit costs about 20 requests where it cost 468, and the reloads
   // after it cost nothing while nothing changed (both trees answered 304). Without the branch (GitHub answers 404) the
   // reader reads page by page, as before.
-  var PACK_MIN = 10, PACK_WANT = 3, packsRead = null;
+  var PACK_MIN = 20, PACK_WANT = 20, packsRead = null;   // bulk only when many pages are wanted at once
   function packIndex() {
     if (packsRead) return packsRead;
     var last = null;

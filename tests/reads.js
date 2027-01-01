@@ -46,7 +46,8 @@ const LIMIT = {
   reload: 10,     // a reload while a fill is unfinished: at most a few packs and pages
   page: 2,        // a page step: its file once, if not read ahead yet
   index: 10,
-  steady: 2       // everything kept: the tree and the packs' tree, answered 304
+  steady: 2,      // everything kept: the tree and the packs' tree, answered 304
+  changed: 2      // one page changed upstream: the new tree and that page, never a pack
 };
 // BB_LEFT=<n> plays GitHub with only n of the hour left: under the reader's KEEP_FREE (2,500) it reads ahead nothing,
 // and a first visit may cost only the page and the menus' pack.
@@ -90,12 +91,22 @@ async function quiet(c, ms, cap) {
 function playedGitHub(dir) {
   const { execFileSync } = require('child_process');
   const git = (...a) => execFileSync('git', ['-C', dir, ...a], { maxBuffer: 1 << 30 });
-  const head = git('rev-parse', 'HEAD').toString().trim(), etag = 'W/"' + head + '"';
+  const head = git('rev-parse', 'HEAD').toString().trim();
+  let etag = 'W/"' + head + '"';
   const entries = git('ls-tree', '-r', '-t', '-l', '-z', 'HEAD').toString().split('\0').filter(Boolean).map(l => {
     const [meta, p] = l.split('\t'), [mode, type, sha, size] = meta.split(/\s+/);
     return type === 'blob' ? { path: p, mode, type, sha, size: +size } : { path: p, mode, type, sha };
   });
-  const tree = JSON.stringify({ sha: head, truncated: false, tree: entries });
+  let tree = JSON.stringify({ sha: head, truncated: false, tree: entries });
+  // One page changed upstream, as a session's push does: its new text under a new sha, a new tree and etag.
+  const changed = {};   // sha -> text
+  playedGitHub.change = p => {   // p: a book; its first Markdown page changes
+    const e = entries.find(x => x.type === 'blob' && x.path.startsWith(p + '/') && x.path.endsWith('.md')), text = git('cat-file', 'blob', e.sha).toString() + '\n<!-- changed by the test -->\n';
+    const sha = require('crypto').createHash('sha1').update('blob ' + Buffer.byteLength(text) + '\0' + text).digest('hex');
+    changed[sha] = text; e.sha = sha; e.size = Buffer.byteLength(text);
+    tree = JSON.stringify({ sha: 'changed' + sha, truncated: false, tree: entries });
+    etag = 'W/"changed' + sha + '"';
+  };
   // The branch packs, as the books' workflow builds it (tools/packs.py), from the same commit; BB_NOPACKS=1 plays a
   // repository without it (GitHub answers 404).
   const packs = {};   // sha -> file
@@ -131,6 +142,7 @@ function playedGitHub(dir) {
       return { status: 200, headers: { ...base, etag, 'content-type': 'application/json' }, body: tree };
     }
     let b = /^\/git\/blobs\/([0-9a-f]{40})$/.exec(p);
+    if (b && changed[b[1]]) return { status: 200, headers: { ...base, 'content-type': 'text/plain' }, body: changed[b[1]] };
     if (b && packs[b[1]]) return { status: 200, headers: { ...base, 'content-type': 'text/plain' }, body: fs.readFileSync(packs[b[1]]) };
     if (b) { try { return { status: 200, headers: { ...base, 'content-type': 'text/plain' }, body: git('cat-file', 'blob', b[1]) }; } catch (e) { return { status: 404, headers: base, body: '{}' }; } }
     b = /^\/contents\/(.*)$/.exec(p);
@@ -207,6 +219,17 @@ function serve() {   // this folder's files on a free local port
     const r = c.take();
     record('reload ' + i, r.kinds.blob || r.kinds.pack ? LIMIT.reload : LIMIT.steady, r);
     if (!FILL || !(r.kinds.blob || r.kinds.pack) || i >= 10) break;
+  }
+
+  if (!LIVE && !LOW) {   // one page pushed upstream: the reload reads the listing and that page, no pack
+    step('one page changed');
+    playedGitHub.change(BOOK);
+    await page.reload();
+    await page.waitForSelector('#main h1, #main p.note', { timeout: 120000 });
+    await settle();
+    const r = c.take();
+    record('one page changed', LIMIT.changed, r);
+    if (r.kinds.pack) { fails.push('one page changed read a pack'); console.log('WRONG a pack was read for one changed page'); }
   }
 
   step('pages');
