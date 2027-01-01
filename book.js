@@ -92,6 +92,22 @@
           };
         });
       },
+      // Many files kept in one step (a pack's pages): [{ book, name, sha, text }], each replacing its older version.
+      putMany: function (list) {
+        var at = Date.now();
+        return run(['files', 'names'], 'readwrite', function (tx) {
+          var names = tx.objectStore('names'), files = tx.objectStore('files');
+          list.forEach(function (f) {
+            files.put({ text: f.text, at: at }, f.book + ':' + f.sha);
+            var rq = names.get(f.book + '/' + f.name);
+            rq.onsuccess = function () {
+              var old = rq.result;
+              if (old && old.sha !== f.sha) files.delete(f.book + ':' + old.sha);
+              names.put({ sha: f.sha, at: at }, f.book + '/' + f.name);
+            };
+          });
+        });
+      },
       has: function (book) {   // name -> sha of the book's kept files
         return run('names', 'readonly', function (tx) {
           var map = {}, rq = tx.objectStore('names').openCursor(range(book + '/'));
@@ -169,6 +185,55 @@
     return e;
   }
   var remaining = Infinity;   // GitHub's allowance left, as its last answer said
+  // What this page has asked GitHub this visit, by kind (a developer reads window.bbReads in the console; the
+  // allowance line shows it on hover): tree, packs (their tree and index), pack, blob, contents, rate_limit (free),
+  // notModified (answered 304, free), refused.
+  var reads = window.bbReads = { tree: 0, packs: 0, pack: 0, blob: 0, contents: 0, rate_limit: 0, notModified: 0, refused: 0, other: 0 };
+  function readKind(path) {
+    return /^\/git\/trees\/packs/.test(path) ? 'packs' : /^\/git\/trees\//.test(path) ? 'tree' : /^\/git\/blobs\//.test(path) ? (packShas[path.slice(11)] ? packShas[path.slice(11)] : 'blob') : /^\/contents\//.test(path) ? 'contents' : 'other';
+  }
+  var packShas = {};   // sha -> 'packs' (the index) or 'pack', for counting
+
+  // The allowance line in the top bar: silent while more than ALLOWANCE_SHOW of the hour are left, then "1,200 of
+  // 5,000 left, back at 14:01" from GitHub's own answer (x-ratelimit-* headers) or its free /rate_limit.
+  var ALLOWANCE_SHOW = 1500, allowance = null;   // { left, limit, reset (s) }
+  function allowanceFrom(r) {
+    var left = parseInt(r.headers.get('x-ratelimit-remaining'), 10), limit = parseInt(r.headers.get('x-ratelimit-limit'), 10), reset = parseInt(r.headers.get('x-ratelimit-reset'), 10);
+    var res = r.headers.get('x-ratelimit-resource');
+    if (!(left >= 0) || res && res !== 'core') return;
+    remaining = left;
+    allowance = { left: left, limit: limit > 0 ? limit : 5000, reset: reset > 0 ? reset : 0 };
+    allowanceLine();
+  }
+  function allowanceLine() {
+    var el = $('allowance');
+    if (!el) return;
+    var counts = Object.keys(reads).filter(function (k) { return reads[k]; }).map(function (k) { return k + ' ' + reads[k]; }).join(', ');
+    el.title = 'GitHub requests of the hour left for your tokens, shared by every page and tool that reads with them. This page asked this visit: ' + (counts || 'nothing') + '.';
+    if (!allowance || allowance.left >= ALLOWANCE_SHOW) { el.hidden = true; return; }
+    var back = allowance.reset ? ', back at ' + new Date(allowance.reset * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+    el.textContent = allowance.left.toLocaleString('en-US') + ' of ' + allowance.limit.toLocaleString('en-US') + ' left' + back;
+    el.hidden = false;
+  }
+  // GitHub's /rate_limit, which GitHub does not count: asked once a visit, so the line is right before any page is read.
+  var rateAsked = false;
+  function rateLimit() {
+    var token = store.get('bb-token');
+    if (rateAsked || !token) return;
+    rateAsked = true;
+    fetch('https://api.github.com/rate_limit', { headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json' }, cache: 'no-store' }).then(function (r) {
+      reads.rate_limit++;
+      if (!r.ok) throw new Error('GitHub answered ' + r.status + ' to /rate_limit');
+      return r.json();
+    }).then(function (d) {
+      var c = d && d.resources && d.resources.core;
+      if (!c) return;
+      remaining = c.remaining;
+      allowance = { left: c.remaining, limit: c.limit, reset: c.reset };
+      allowanceLine();
+    }).catch(function (err) { note('rate_limit', err); });
+  }
+
   function api(path, raw, etag) {
     var repo = store.get('bb-repo'), token = store.get('bb-token');
     if (!repo || !token) return Promise.reject(new SignInError(''));
@@ -181,8 +246,9 @@
       e.why = 'GitHub could not be reached';
       throw e;
     }).then(function (r) {
-      var left = parseInt(r.headers.get('x-ratelimit-remaining'), 10);
-      if (left >= 0) remaining = left;
+      allowanceFrom(r);
+      if (r.status === 304) reads.notModified++; else if (r.ok) reads[readKind(path)]++; else reads.refused++;
+      allowanceLine();
       if (r.status === 304) return null;   // not changed since etag: the caller keeps what it has
       if (r.status === 401) throw new SignInError('The token was not accepted.');
       var spent = r.headers.get('x-ratelimit-remaining') === '0', after = parseInt(r.headers.get('retry-after'), 10);
@@ -191,7 +257,7 @@
         waitUntil = spent && reset > 0 ? reset * 1000 : Date.now() + (after > 0 ? after : 60) * 1000;
         throw limitError();
       }
-      if ((r.status === 403 || r.status === 404) && (path === '/contents/' || path.indexOf('/git/trees/') === 0)) throw new SignInError('The repository was not found, or the token cannot read it.');
+      if ((r.status === 403 || r.status === 404) && (path === '/contents/' || path.indexOf('/git/trees/HEAD') === 0)) throw new SignInError('The repository was not found, or the token cannot read it.');
       if (!r.ok) throw new Error('GitHub answered ' + r.status + '.');
       return raw ? r.text() : r.json().then(function (d) { if (etag !== undefined) d = { body: d, etag: r.headers.get('etag') }; return d; });
     });
@@ -226,6 +292,7 @@
       var files = {}, sizes = {};
       d.body.tree.forEach(function (e) {
         var parts = e.path.split('/');
+        if (parts[0].charAt(0) === '.') return;   // .github and the like: not a book
         if (e.type === 'tree' && parts.length === 1) { files[e.path] = files[e.path] || {}; sizes[e.path] = sizes[e.path] || {}; }
         else if (e.type === 'blob' && parts.length === 2) {
           (files[parts[0]] = files[parts[0]] || {})[parts[1]] = e.sha;
@@ -244,7 +311,7 @@
     return readShelf().then(function (t) {
       if (t) return (books = t.books);
       return api('/contents/').then(function (items) {
-        return (books = items.filter(function (it) { return it.type === 'dir'; }).map(function (it) { return it.name; }));
+        return (books = items.filter(function (it) { return it.type === 'dir' && it.name.charAt(0) !== '.'; }).map(function (it) { return it.name; }));
       });
     });
   }
@@ -309,14 +376,101 @@
   // GitHub's allowance left (shared by every page reading with the owner's tokens) falls under KEEP_FREE. (Until
   // 2026-12-28 every file of a book larger than localStorage was read again at every page shown: the viewer book,
   // 295 files and 86 MB, cost about 300 of GitHub's 5,000 requests an hour a page.)
+  //
+  // Packs: when many pages are not kept (a first visit, a new browser, after sign-out), they are read
+  // from the packs of the books' repository, its branch packs (built every few hours by the repository's workflow with
+  // tools/packs.py): navs.json with every book's menu, and about a dozen packs of about 24 MB holding all the pages,
+  // each a JSON object {git blob sha: text}, listed in index.json. A pack is read only when it holds at least
+  // PACK_WANT pages not kept in their current version; pages changed after the packs were built, and any page the packs
+  // lack, are read one by one as before. So a first visit costs about 20 requests where it cost 468, and the reloads
+  // after it cost nothing while nothing changed (both trees answered 304). Without the branch (GitHub answers 404) the
+  // reader reads page by page, as before.
+  var PACK_MIN = 10, PACK_WANT = 3, packsRead = null;
+  function packIndex() {
+    if (packsRead) return packsRead;
+    var last = null;
+    try { last = JSON.parse(store.get('bb-packs')); } catch (e) { note('kept packs index unreadable', e); last = null; }
+    if (last && last.repo !== store.get('bb-repo')) last = null;
+    return (packsRead = api('/git/trees/packs', false, last && last.etag || '').then(function (d) {
+      if (d === null) return last;
+      var files = {};
+      (d.body && d.body.tree || []).forEach(function (e) { if (e.type === 'blob') files[e.path] = e.sha; });
+      if (!files['index.json']) return null;
+      if (last && last.files && last.files['index.json'] === files['index.json'] && last.index) {
+        last.etag = d.etag; last.files = files;
+        store.set('bb-packs', JSON.stringify(last));
+        return last;
+      }
+      packShas[files['index.json']] = 'packs';
+      return api('/git/blobs/' + files['index.json'], true).then(function (text) {
+        var got = { repo: store.get('bb-repo'), etag: d.etag, files: files, index: JSON.parse(text) };
+        store.set('bb-packs', JSON.stringify(got));
+        return got;
+      });
+    }).then(function (p) {
+      if (p) Object.keys(p.files).forEach(function (n) { if (n !== 'index.json') packShas[p.files[n]] = 'pack'; });
+      return p;
+    }, function (err) { note('packs', err); return null; }));
+  }
+  // The pages not kept in their current version: sha -> [{ book, name }].
+  function missing(only) {
+    var all = shelfNow.files, list = shelfNow.books;
+    return Promise.all(list.map(function (b) { return kept.has(b); })).then(function (haves) {
+      var miss = {}, n = 0;
+      list.forEach(function (b, i) {
+        var files = all[b] || {}, have = haves[i];
+        Object.keys(files).forEach(function (name) {
+          if (!/\.(md|html|json)$/.test(name) || have[name] === files[name] || only && !only(name)) return;
+          (miss[files[name]] = miss[files[name]] || []).push({ book: b, name: name });
+          n++;
+        });
+      });
+      return { by: miss, count: n };
+    });
+  }
+  // Pages read from the packs: only the menus (which = 'navs') or all; the packs holding most of the open book first.
+  function fromPacks(which, first, go) {
+    var only = which === 'navs' ? function (n) { return n === 'nav.json'; } : null;
+    return missing(only).then(function (m) {
+      if (m.count < (which === 'navs' ? PACK_WANT : PACK_MIN) || !go()) return false;
+      return packIndex().then(function (p) {
+        if (!p || !p.index || !p.index.packs) return false;
+        var jobs = Object.keys(p.index.packs).filter(function (n) { return p.files[n] && (which !== 'navs' || n === 'navs.json'); }).map(function (n) {
+          var want = p.index.packs[n].filter(function (sha) { return m.by[sha]; });
+          var mine = want.filter(function (sha) { return m.by[sha].some(function (f) { return f.book === first; }); }).length;
+          return { name: n, want: want, mine: mine };
+        }).filter(function (j) { return j.want.length >= PACK_WANT || j.name === 'navs.json' && j.want.length; });
+        jobs.sort(function (x, y) { return (y.name === 'navs.json') - (x.name === 'navs.json') || y.mine - x.mine || y.want.length - x.want.length; });
+        function lane() {
+          if (!jobs.length) return Promise.resolve(true);
+          if (!go()) return Promise.resolve(false);
+          var j = jobs.shift();
+          return api('/git/blobs/' + p.files[j.name], true).then(function (text) {
+            var body = JSON.parse(text), list = [];
+            j.want.forEach(function (sha) { if (typeof body[sha] === 'string') m.by[sha].forEach(function (f) { list.push({ book: f.book, name: f.name, sha: sha, text: body[sha] }); }); });
+            body = null;
+            return kept.putMany(list);
+          }).then(function (ok) { return ok ? lane() : false; }, function (err) { note('pack ' + j.name, err); return false; });
+        }
+        return Promise.all([lane(), lane()]).then(function (r) { return r.every(Boolean); });
+      });
+    });
+  }
+  function fetching() { return !document.hidden && !offline && remaining > KEEP_FREE; }
+  // The menus of every book, for the books menu: from the packs when several are not kept, before they are asked one by one.
+  function menusFirst(book) {
+    if (offline || !shelfNow || !shelfNow.files) return Promise.resolve();
+    return fromPacks('navs', book, fetching).catch(function (err) { note('menus from the packs', err); });
+  }
+
   var READ_AHEAD_MAX = 400, KEEP_FREE = 2500, readAhead = false;
   function readAll(first) {
     if (readAhead || offline || !shelfNow || !shelfNow.files) return;
     readAhead = true;
     var all = shelfNow.files, order = [first].concat(shelfNow.books.filter(function (b) { return b !== first; })), asked = 0;
     try { if (navigator.storage && navigator.storage.persist && !/Firefox\//.test(navigator.userAgent)) navigator.storage.persist(); } catch (e) { note('storage.persist', e); }
-    function go() { return !document.hidden && !offline && asked < READ_AHEAD_MAX && remaining > KEEP_FREE; }
-    order.reduce(function (p, book) {
+    function go() { return fetching() && asked < READ_AHEAD_MAX; }
+    fromPacks('all', first, fetching).catch(function (err) { note('read-ahead from the packs', err); }).then(function () { return order.reduce(function (p, book) {
       return p.then(function (on) {
         if (!on || !go()) return false;
         return kept.has(book).then(function (have) {
@@ -332,7 +486,7 @@
           return Promise.all([lane(), lane(), lane()]).then(function (r) { return r.every(Boolean); });
         });
       });
-    }, Promise.resolve(true)).catch(function (err) { note('read-ahead', err); });   // the rest read when opened
+    }, Promise.resolve(true)); }).catch(function (err) { note('read-ahead', err); });   // the rest read when opened
   }
 
   function signedIn(on) {
@@ -522,7 +676,7 @@
         scrollToHeading(anchor);
         hereInView();
         show();
-        readTitles().then(function () { readAll(book); });
+        menusFirst(book).then(readTitles).then(function () { readAll(book); });
       });
     });
   }
@@ -532,6 +686,7 @@
     closeBooks();
     if (!store.get('bb-repo') || !store.get('bb-token')) { clearKept(); return signIn(''); }
     if (offline && Date.now() > offline.retry) forget();   // GitHub asked again, at most once a minute
+    rateLimit();
     try {
       var hash = location.hash.replace(/^#\/?/, ''), at = hash.indexOf('#');
       if (at >= 0) { anchor = decodeURIComponent(hash.slice(at + 1)); hash = hash.slice(0, at); }

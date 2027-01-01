@@ -86,3 +86,7 @@ main img { max-width: 100%; height: auto; }   /* a picture narrowed to the colum
 }
 /* A page shown from the copy kept in the browser while GitHub cannot be asked: one quiet line over it. */
 .kept-note { color: var(--grey); font-size: 0.85em; margin: 0 0 1em; }
+
+/* GitHub's allowance left, shown only when little is left (book.js, allowanceLine) */
+.top .allowance { margin-left: auto; color: #aaa; font-size: 13px; white-space: nowrap; }
+.top .allowance:not([hidden]) + .signout { margin-left: 0; }

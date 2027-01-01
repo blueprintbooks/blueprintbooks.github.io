@@ -36,18 +36,22 @@ const REPO = process.env.BB_REPO || 'books/books', TOKEN = process.env.BB_TOKEN 
 if (LIVE && !(process.env.BB_REPO && process.env.BB_TOKEN)) { console.error('--live needs BB_REPO and BB_TOKEN'); process.exit(2); }
 if (!LIVE && !(DATA && fs.existsSync(path.join(DATA, '.git')))) { console.error('the played GitHub needs a clone of the books\' repository: --data DIR or BB_DATA'); process.exit(2); }
 
-const READ_AHEAD_MAX = 400;
-// Limits, counted requests (304 apart): listing 1, the books' menus about one per book, the page 1, read-ahead its cap.
+// Limits, counted requests (304 and the free /rate_limit apart). A browser with nothing kept reads the
+// books from their packs (tools/packs.py, a branch packs of the books' repository): the tree, the packs' tree, their
+// index, the menus' pack, the page, then the other packs (11 for 261 MB of books) and the pages changed since
+// the packs were built, one by one. Before, a first visit read one request a page: 468, and about 400 a reload until
+// all 1,716 pages were kept.
 const LIMIT = {
-  first: READ_AHEAD_MAX + 100,   // tree + every nav.json (64 books in December 2026) + page + read-ahead
-  reload: READ_AHEAD_MAX + 5,    // while filling: tree (304) + read-ahead
-  page: 2,                       // a page step: its file once, if not read ahead yet
-  index: READ_AHEAD_MAX + 5,
-  steady: 2                      // everything kept: the tree, answered 304
+  first: 40,      // tree + packs tree + index + navs pack + page + the packs (11) + pages newer than the packs
+  reload: 10,     // a reload while a fill is unfinished: at most a few packs and pages
+  page: 2,        // a page step: its file once, if not read ahead yet
+  index: 10,
+  steady: 2       // everything kept: the tree and the packs' tree, answered 304
 };
+const FILLED = 0.97;   // after the first visit, at least this share of the books' pages is kept
 
-function counter(ctx) {
-  const c = { n: 0, notModified: 0, kinds: {}, inflight: 0, last: Date.now() };
+function counter(ctx, isPack) {
+  const c = { n: 0, notModified: 0, free: 0, kinds: {}, inflight: 0, last: Date.now() };
   ctx.on('request', r => { if (r.url().startsWith('https://api.github.com/')) { c.inflight++; c.last = Date.now(); } });
   ctx.on('framenavigated', f => { if (!f.parentFrame()) c.inflight = 0; });   // the page reloaded: its open requests are gone
   const done = r => { if (r.url().startsWith('https://api.github.com/')) { c.inflight--; c.last = Date.now(); } };
@@ -55,14 +59,15 @@ function counter(ctx) {
     if (!r.url().startsWith('https://api.github.com/')) return;
     const resp = await r.response();
     const st = resp ? resp.status() : 0, u = new URL(r.url()).pathname;
-    const kind = /\/git\/trees\//.test(u) ? 'tree' : /\/git\/blobs\//.test(u) ? 'blob' : /\/contents\//.test(u) ? 'contents' : 'other';
+    const kind = /\/git\/trees\//.test(u) ? 'tree' : /\/git\/blobs\//.test(u) ? (isPack(u.split('/').pop()) ? 'pack' : 'blob') : /\/contents\//.test(u) ? 'contents' : 'other';
+    if (u === '/rate_limit') { c.free++; return done(r); }   // GitHub does not count it
     if (st === 304) c.notModified++; else { c.n++; c.kinds[kind] = (c.kinds[kind] || 0) + 1; }
     if (st >= 400) c.kinds['status ' + st] = (c.kinds['status ' + st] || 0) + 1;
     done(r);
   });
   ctx.on('requestfailed', done);
   c.reset = () => { c.inflight = 0; };
-  c.take = () => { const out = { n: c.n, notModified: c.notModified, kinds: c.kinds }; c.n = 0; c.notModified = 0; c.kinds = {}; return out; };
+  c.take = () => { const out = { n: c.n, notModified: c.notModified, free: c.free, kinds: c.kinds }; c.n = 0; c.notModified = 0; c.free = 0; c.kinds = {}; return out; };
   return c;
 }
 
@@ -87,16 +92,42 @@ function playedGitHub(dir) {
     return type === 'blob' ? { path: p, mode, type, sha, size: +size } : { path: p, mode, type, sha };
   });
   const tree = JSON.stringify({ sha: head, truncated: false, tree: entries });
+  // The branch packs, as the books' workflow builds it (tools/packs.py), from the same commit; BB_NOPACKS=1 plays a
+  // repository without it (GitHub answers 404).
+  const packs = {};   // sha -> file
+  let packTree = null, packEtag = null;
+  if (process.env.BB_NOPACKS !== '1') {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'bb-packs-'));
+    execFileSync('python3', [path.join(__dirname, '..', 'tools', 'packs.py'), dir, out], { stdio: ['ignore', 'inherit', 'inherit'] });
+    const list = fs.readdirSync(out).sort().map(n => {
+      const f = path.join(out, n), sha = execFileSync('git', ['hash-object', f]).toString().trim();
+      packs[sha] = f;
+      return { path: n, mode: '100644', type: 'blob', sha, size: fs.statSync(f).size };
+    });
+    packEtag = 'W/"' + list.map(e => e.sha).join('').slice(0, 40) + '"';
+    packTree = JSON.stringify({ sha: 'packs', truncated: false, tree: list });
+  }
+  playedGitHub.isPack = sha => !!packs[sha];
   const base = { 'access-control-allow-origin': '*', 'access-control-expose-headers': 'ETag, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After',
     'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '5000', 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 3600) };
   return req => {
     const u = new URL(req.url()), m = /^\/repos\/[^/]+\/[^/]+(\/.*)$/.exec(u.pathname), p = m ? m[1] : '';
     if (req.method() === 'OPTIONS') return { status: 204, headers: { ...base, 'access-control-allow-headers': 'authorization, accept, if-none-match' } };
+    if (u.pathname === '/rate_limit') {
+      const r = { limit: 5000, used: 0, remaining: +(process.env.BB_LEFT || 5000), reset: Math.floor(Date.now() / 1000) + 1800 };
+      return { status: 200, headers: { ...base, 'content-type': 'application/json' }, body: JSON.stringify({ resources: { core: r, graphql: r }, rate: r }) };
+    }
+    if (p.indexOf('/git/trees/packs') === 0) {
+      if (!packTree) return { status: 404, headers: base, body: '{"message":"Not Found"}' };
+      if (req.headers()['if-none-match'] === packEtag) return { status: 304, headers: { ...base, etag: packEtag } };
+      return { status: 200, headers: { ...base, etag: packEtag, 'content-type': 'application/json' }, body: packTree };
+    }
     if (p === '/git/trees/HEAD') {
       if (req.headers()['if-none-match'] === etag) return { status: 304, headers: { ...base, etag } };
       return { status: 200, headers: { ...base, etag, 'content-type': 'application/json' }, body: tree };
     }
     let b = /^\/git\/blobs\/([0-9a-f]{40})$/.exec(p);
+    if (b && packs[b[1]]) return { status: 200, headers: { ...base, 'content-type': 'text/plain' }, body: fs.readFileSync(packs[b[1]]) };
     if (b) { try { return { status: 200, headers: { ...base, 'content-type': 'text/plain' }, body: git('cat-file', 'blob', b[1]) }; } catch (e) { return { status: 404, headers: base, body: '{}' }; } }
     b = /^\/contents\/(.*)$/.exec(p);
     if (b) {
@@ -133,7 +164,7 @@ function serve() {   // this folder's files on a free local port
     try { await route.fulfill(played ? played(route.request()) : { response: await route.fetch() }); } catch (e) { await route.abort(); }
   });
   console.log(played ? 'GitHub played from ' + DATA + ' (no request reaches GitHub)' : 'GitHub asked live');
-  const c = counter(ctx);
+  const c = counter(ctx, sha => !!(playedGitHub.isPack && playedGitHub.isPack(sha)));
   const page = ctx.pages()[0] || await ctx.newPage();
   page.on('crash', () => { console.log('WRONG the page crashed'); process.exit(1); });
   const results = [], fails = [];
@@ -141,7 +172,7 @@ function serve() {   // this folder's files on a free local port
     results.push({ step, limit, ...r });
     const ok = r.n <= limit;
     if (!ok) fails.push(step);
-    console.log((ok ? 'ok    ' : 'WRONG ') + step.padEnd(22) + String(r.n).padStart(5) + ' requests (limit ' + limit + ')' + (r.notModified ? ', ' + r.notModified + ' answered 304' : '') + '  ' + JSON.stringify(r.kinds));
+    console.log((ok ? 'ok    ' : 'WRONG ') + step.padEnd(22) + String(r.n).padStart(5) + ' requests (limit ' + limit + ')' + (r.notModified ? ', ' + r.notModified + ' answered 304' : '') + (r.free ? ', ' + r.free + ' free' : '') + '  ' + JSON.stringify(r.kinds));
   };
   const failures = async () => page.evaluate(() => Array.isArray(window.bbFailures) ? window.bbFailures.slice() : null);
   const settle = () => quiet(c, 6000, 300000);
@@ -155,6 +186,14 @@ function serve() {   // this folder's files on a free local port
   await page.waitForSelector('#main h1, #main p.note', { timeout: 120000 });
   await settle();
   record('first visit', LIMIT.first, c.take());
+  const keptCount = () => page.evaluate(() => new Promise(res => { const rq = indexedDB.open('bb'); rq.onsuccess = () => { try { const t = rq.result.transaction('names').objectStore('names').count(); t.onsuccess = () => res(t.result); } catch (e) { res(-1); } }; rq.onerror = () => res(-2); }));
+  if (!LIVE) {   // the books' pages, as the reader keeps them: .md, .html and .json one folder deep, not in a dot folder
+    const all = require('child_process').execFileSync('git', ['-C', DATA, 'ls-tree', '-r', '--name-only', 'HEAD'], { maxBuffer: 1 << 30 }).toString().split('\n')
+      .filter(p => p.split('/').length === 2 && !p.startsWith('.') && /\.(md|html|json)$/.test(p)).length;
+    const k = await keptCount(), ok = k >= all * FILLED;
+    if (!ok) fails.push('first visit kept');
+    console.log((ok ? 'ok    ' : 'WRONG ') + 'kept after the first visit ' + k + ' of ' + all + ' pages (at least ' + Math.round(FILLED * 100) + '%)');
+  }
 
   for (let i = 1; ; i++) {
     step('reload ' + i);
@@ -162,8 +201,8 @@ function serve() {   // this folder's files on a free local port
     await page.waitForSelector('#main h1, #main p.note', { timeout: 120000 });
     await settle();
     const r = c.take();
-    record('reload ' + i, r.kinds.blob ? LIMIT.reload : LIMIT.steady, r);
-    if (!FILL || !r.kinds.blob || i >= 10) break;
+    record('reload ' + i, r.kinds.blob || r.kinds.pack ? LIMIT.reload : LIMIT.steady, r);
+    if (!FILL || !(r.kinds.blob || r.kinds.pack) || i >= 10) break;
   }
 
   step('pages');
