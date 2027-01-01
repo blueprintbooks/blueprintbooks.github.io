@@ -457,10 +457,12 @@
     });
   }
   function fetching() { return !document.hidden && !offline && remaining > KEEP_FREE; }
-  // The menus of every book, for the books menu: from the packs when several are not kept, before they are asked one by one.
+  // The menus of every book, for the books menu: from the packs when several are not kept, before they are asked one by
+  // one. Also while little of the allowance is left (under KEEP_FREE): the menus are read in any case, and their pack
+  // is one request where they are one a book.
   function menusFirst(book) {
     if (offline || !shelfNow || !shelfNow.files) return Promise.resolve();
-    return fromPacks('navs', book, fetching).catch(function (err) { note('menus from the packs', err); });
+    return fromPacks('navs', book, function () { return !offline; }).catch(function (err) { note('menus from the packs', err); });
   }
 
   var READ_AHEAD_MAX = 400, KEEP_FREE = 2500, readAhead = false;

@@ -19,7 +19,7 @@ browser with a read-only GitHub token, which the visitor types once (a password 
   a real token and the real books, and counts the requests to GitHub's API (the token owner's hourly allowance): a first
   visit, a reload, ten pages and the index, each against its limit, with GitHub played from a clone of the books (no
   request reaches GitHub; `--live` asks the real one); `--fill` reloads until every page is kept and then
-  checks that a reload costs nothing GitHub counts.
+  checks that a reload costs nothing GitHub counts. The release check also plays a first visit with 1,200 of the hour left (`BB_LEFT=1200`), which must cost no more than 10.
 
 The token is kept in the browser's storage for this origin, which every Pages site of the organisation shares
 (`https://blueprintbooks.github.io/<repository>/`). So the organisation has no other Pages site.

@@ -48,6 +48,10 @@ const LIMIT = {
   index: 10,
   steady: 2       // everything kept: the tree and the packs' tree, answered 304
 };
+// BB_LEFT=<n> plays GitHub with only n of the hour left: under the reader's KEEP_FREE (2,500) it reads ahead nothing,
+// and a first visit may cost only the page and the menus' pack.
+const LEFT = +(process.env.BB_LEFT || 5000), LOW = LEFT < 2500;
+if (LOW) LIMIT.first = LIMIT.index = 10;
 const FILLED = 0.97;   // after the first visit, at least this share of the books' pages is kept
 
 function counter(ctx, isPack) {
@@ -109,7 +113,7 @@ function playedGitHub(dir) {
   }
   playedGitHub.isPack = sha => !!packs[sha];
   const base = { 'access-control-allow-origin': '*', 'access-control-expose-headers': 'ETag, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After',
-    'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '5000', 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 3600) };
+    'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': String(+(process.env.BB_LEFT || 5000)), 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 3600) };
   return req => {
     const u = new URL(req.url()), m = /^\/repos\/[^/]+\/[^/]+(\/.*)$/.exec(u.pathname), p = m ? m[1] : '';
     if (req.method() === 'OPTIONS') return { status: 204, headers: { ...base, 'access-control-allow-headers': 'authorization, accept, if-none-match' } };
@@ -187,7 +191,7 @@ function serve() {   // this folder's files on a free local port
   await settle();
   record('first visit', LIMIT.first, c.take());
   const keptCount = () => page.evaluate(() => new Promise(res => { const rq = indexedDB.open('bb'); rq.onsuccess = () => { try { const t = rq.result.transaction('names').objectStore('names').count(); t.onsuccess = () => res(t.result); } catch (e) { res(-1); } }; rq.onerror = () => res(-2); }));
-  if (!LIVE) {   // the books' pages, as the reader keeps them: .md, .html and .json one folder deep, not in a dot folder
+  if (!LIVE && !LOW) {   // the books' pages, as the reader keeps them: .md, .html and .json one folder deep, not in a dot folder
     const all = require('child_process').execFileSync('git', ['-C', DATA, 'ls-tree', '-r', '--name-only', 'HEAD'], { maxBuffer: 1 << 30 }).toString().split('\n')
       .filter(p => p.split('/').length === 2 && !p.startsWith('.') && /\.(md|html|json)$/.test(p)).length;
     const k = await keptCount(), ok = k >= all * FILLED;
